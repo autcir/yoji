@@ -1,0 +1,2354 @@
+import { randomUUID } from 'node:crypto';
+import express, { type NextFunction, type Request, type Response, type Router } from 'express';
+import type {
+  Agent,
+  AgentProvider,
+  AgentRun,
+  AgentType,
+  Approval,
+  ApprovalType,
+  AuthStatus,
+  BudgetLimit,
+  DocumentCategory,
+  DocumentSourceOfTruth,
+  GovernancePolicy,
+  Incident,
+  IncidentSeverity,
+  IncidentStatus,
+  IntegrationId,
+  KnowledgeDocument,
+  OverviewSummary,
+  Permission,
+  Project,
+  Repository,
+  RiskLevel,
+  RunStatus,
+  Task,
+  TaskPriority,
+  TaskStatus,
+} from '../shared/commandCenter';
+import { checkErosHealth } from './integrations/eros';
+import { checkGitHubHealth, syncGitHubRepository } from './integrations/github';
+import { probeMcpServer } from './integrations/mcp';
+import { checkOpenHandsHealth, dispatchOpenHandsRun, stopOpenHandsRun } from './integrations/openhands';
+import {
+  RateLimiter,
+  SessionManager,
+  hasPermission,
+  isUsingEphemeralEncryptionKey,
+  isValidRole,
+  redactSecrets,
+  sanitizeHttpUrl,
+  timingSafeStringEqual,
+  validateExternalUrl,
+  validateGitHubRepoSlug,
+  verifyHmacSha256Signature,
+  verifyPassword,
+} from './security';
+import { createBrainRouter } from './brain/router';
+import { createPhase9Router } from './intelligence/router';
+import { CommandCenterStore, type StoredUser } from './store';
+
+interface AuthedRequest extends Request {
+  autcirUser?: StoredUser;
+  autcirToken?: string;
+  rawBody?: Buffer;
+}
+
+const VALID_TASK_STATUSES: readonly TaskStatus[] = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done'];
+const VALID_TASK_PRIORITIES: readonly TaskPriority[] = ['critical', 'high', 'medium', 'low'];
+const VALID_AGENT_PROVIDERS: readonly AgentProvider[] = ['openhands', 'eros', 'mcp', 'claude_code', 'codex'];
+const VALID_AGENT_TYPES: readonly AgentType[] = ['coding', 'devops', 'review', 'mcp', 'orchestrator'];
+const VALID_APPROVAL_TYPES: readonly ApprovalType[] = ['plan', 'pull_request', 'critical_file_edit', 'deployment', 'access_change', 'policy_change'];
+const VALID_RISKS: readonly RiskLevel[] = ['low', 'medium', 'high', 'critical'];
+const VALID_INCIDENT_SEV: readonly IncidentSeverity[] = ['sev1', 'sev2', 'sev3', 'sev4'];
+const VALID_INCIDENT_STATUS: readonly IncidentStatus[] = ['open', 'investigating', 'mitigated', 'resolved'];
+const VALID_DOC_CATS: readonly DocumentCategory[] = ['adr', 'runbook', 'incident_report', 'deployment_notes', 'checklist'];
+const VALID_DOC_SOURCES: readonly DocumentSourceOfTruth[] = ['eros', 'repository', 'local'];
+const VALID_RUN_STATUSES: readonly RunStatus[] = ['queued', 'running', 'awaiting_approval', 'succeeded', 'failed', 'stopped'];
+
+function str(value: unknown, maxLen = 500): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
+
+function paramStr(value: string | string[] | undefined): string {
+  if (Array.isArray(value)) return value[0] ?? '';
+  return value ?? '';
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function clientIp(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+export function createApiRouter(store: CommandCenterStore, sessions = new SessionManager()): Router {
+  const router = express.Router();
+  const apiLimiter = new RateLimiter();
+  const authLimiter = new RateLimiter();
+
+  router.use(
+    express.json({
+      limit: '1mb',
+      verify: (req, _res, buf) => {
+        (req as AuthedRequest).rawBody = buf;
+      },
+    }),
+  );
+
+  // General API sliding-window rate limit (300 requests / 60s per IP)
+  router.use((req, res, next) => {
+    if (req.path === '/health') {
+      next();
+      return;
+    }
+    const check = apiLimiter.check(`api:${clientIp(req)}`, 300, 60_000);
+    if (!check.allowed) {
+      res.setHeader('Retry-After', String(check.retryAfterSec));
+      res.status(429).json({ error: 'API rate limit exceeded. Retry later.' });
+      return;
+    }
+    next();
+  });
+
+  // ---------------------------------------------------------------------------
+  // Project-Level Ownership & Resource Scope Helpers (IDOR Defense)
+  // ---------------------------------------------------------------------------
+
+  const isOrgWidePrivileged = (user: StoredUser): boolean => user.role === 'owner' || user.role === 'admin';
+
+  const canAccessProject = (user: StoredUser, project: Project): boolean => {
+    if (isOrgWidePrivileged(user)) return true;
+    return project.ownerId === user.id || project.memberIds.includes(user.id);
+  };
+
+  const canAccessProjectId = (user: StoredUser, projectId?: string): boolean => {
+    if (isOrgWidePrivileged(user)) return true;
+    if (!projectId) return true; // Org-wide item not bound to a specific project
+    const project = store.getState().projects.find((p) => p.id === projectId);
+    if (!project) return false;
+    return canAccessProject(user, project);
+  };
+
+  const denyProjectAccess = (
+    user: StoredUser,
+    res: Response,
+    resourceType: string,
+    resourceId: string,
+    projectId?: string,
+  ): void => {
+    store.appendAudit({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: `${resourceType}:access_denied`,
+      resourceType,
+      resourceId,
+      outcome: 'denied',
+      details: `User "${user.email}" is not a member of project "${projectId || 'unknown'}"`,
+    });
+    res.status(403).json({ error: 'Access denied: you are not assigned to this project' });
+  };
+
+  const authenticate = (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    const token = authHeader.slice(7).trim();
+    const session = sessions.get(token);
+    if (!session) {
+      res.status(401).json({ error: 'Session expired or invalid' });
+      return;
+    }
+    const user = store.getState().users.find((u) => u.id === session.userId && u.status === 'active');
+    if (!user) {
+      sessions.revoke(token);
+      res.status(401).json({ error: 'User account is inactive' });
+      return;
+    }
+    req.autcirUser = user;
+    req.autcirToken = token;
+    next();
+  };
+
+  const requirePerm = (perm: Permission, resourceType: string) => {
+    return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+      const user = req.autcirUser;
+      if (!user) {
+        res.status(401).json({ error: 'Authentication required' });
+        return;
+      }
+      if (!hasPermission(user.role, perm)) {
+        store.appendAudit({
+          actorUserId: user.id,
+          actorEmail: user.email,
+          actorRole: user.role,
+          action: `${resourceType}:${perm}`,
+          resourceType,
+          resourceId: paramStr(req.params.id) || '*',
+          outcome: 'denied',
+          details: `Role "${user.role}" lacks required permission "${perm}"`,
+        });
+        res.status(403).json({ error: `Insufficient role permissions (${perm} required)` });
+        return;
+      }
+      next();
+    };
+  };
+
+  // ---------------------------------------------------------------------------
+  // Public Health, Auth & Signed Webhook Endpoints
+  // ---------------------------------------------------------------------------
+
+  router.get('/health', (_req, res) => {
+    res.json({
+      status: 'ok',
+      service: 'autcir-devops-command-center',
+      version: '1.0.0',
+      timestamp: nowIso(),
+    });
+  });
+
+  router.get('/auth/status', (_req, res) => {
+    const state = store.getState();
+    const eros = state.integrations.find((i) => i.id === 'eros');
+    const payload: AuthStatus = {
+      claimed: state.users.length > 0,
+      passcodeEnabled: Boolean(process.env.AUTCIR_ADMIN_PASSCODE?.trim()),
+      organizationName: state.organization.name,
+      erosConfigured: Boolean(eros?.endpointUrl),
+      ephemeralEncryptionKey: isUsingEphemeralEncryptionKey(),
+    };
+    res.json(payload);
+  });
+
+  router.post('/auth/claim', (req, res) => {
+    const rate = authLimiter.check(`claim:${clientIp(req)}`, 10, 15 * 60_000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({ error: 'Too many workspace claim attempts. Try again later.' });
+      return;
+    }
+
+    const state = store.getState();
+    if (state.users.length > 0) {
+      res.status(409).json({ error: 'Workspace has already been initialized. Sign in with your account.' });
+      return;
+    }
+    const email = str(req.body?.email, 160).toLowerCase();
+    const name = str(req.body?.name, 120);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const orgName = str(req.body?.organizationName, 120);
+
+    if (!email || !email.includes('@')) {
+      res.status(400).json({ error: 'Valid work email is required' });
+      return;
+    }
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Full name must be at least 2 characters' });
+      return;
+    }
+    if (password.length < 10) {
+      res.status(400).json({ error: 'Password must be at least 10 characters' });
+      return;
+    }
+
+    if (orgName) {
+      state.organization.name = orgName;
+      state.organization.updatedAt = nowIso();
+    }
+
+    const owner = store.createUser({ email, name, password, role: 'owner' });
+    owner.lastLoginAt = nowIso();
+    store.save();
+
+    const session = sessions.create(owner.id);
+    store.appendAudit({
+      actorUserId: owner.id,
+      actorEmail: owner.email,
+      actorRole: owner.role,
+      action: 'workspace:claim',
+      resourceType: 'organization',
+      resourceId: state.organization.id,
+      outcome: 'success',
+      details: `Initialized AutCir workspace "${state.organization.name}" with owner ${owner.email}`,
+    });
+
+    res.status(201).json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      user: store.toPublicUser(owner),
+    });
+  });
+
+  router.post('/auth/login', (req, res) => {
+    const state = store.getState();
+    const email = str(req.body?.email, 160).toLowerCase();
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const envPasscode = process.env.AUTCIR_ADMIN_PASSCODE?.trim();
+
+    const authKey = `login:${clientIp(req)}:${email || 'unknown'}`;
+    const rate = authLimiter.check(authKey, 15, 15 * 60_000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({ error: 'Account temporarily locked due to failed sign-in attempts. Try again later.' });
+      return;
+    }
+
+    if (!email || !password) {
+      res.status(400).json({ error: 'Email and password are required' });
+      return;
+    }
+
+    let user = state.users.find((u) => u.email === email);
+
+    // Optional server-side AUTCIR_ADMIN_PASSCODE override for emergency/bootstrap login.
+    if (!user && envPasscode && timingSafeStringEqual(password, envPasscode) && state.users.length === 0) {
+      user = store.createUser({
+        email,
+        name: email.split('@')[0] || 'Workspace Owner',
+        password,
+        role: 'owner',
+      });
+    } else if (user) {
+      const passwordMatches =
+        verifyPassword(password, user.passwordHash) ||
+        (Boolean(envPasscode) && user.role === 'owner' && timingSafeStringEqual(password, envPasscode!));
+      if (!passwordMatches || user.status !== 'active') {
+        const failure = authLimiter.recordAuthFailure(authKey, 5, 15 * 60_000);
+        store.appendAudit({
+          actorUserId: user.id,
+          actorEmail: user.email,
+          actorRole: user.role,
+          action: 'auth:login',
+          resourceType: 'session',
+          resourceId: user.id,
+          outcome: 'denied',
+          details: failure.locked
+            ? 'Invalid password — temporary brute-force lockout engaged (5 consecutive failures)'
+            : 'Invalid password or suspended account',
+        });
+        if (failure.locked) {
+          res.setHeader('Retry-After', '900');
+          res.status(429).json({ error: 'Too many failed login attempts. Account temporarily locked.' });
+          return;
+        }
+        res.status(401).json({ error: 'Invalid credentials' });
+        return;
+      }
+    } else {
+      authLimiter.recordAuthFailure(authKey, 5, 15 * 60_000);
+      res.status(401).json({ error: 'Invalid credentials' });
+      return;
+    }
+
+    authLimiter.resetAuthFailures(authKey);
+    user.lastLoginAt = nowIso();
+    store.save();
+    const session = sessions.create(user.id);
+    store.appendAudit({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'auth:login',
+      resourceType: 'session',
+      resourceId: user.id,
+      outcome: 'success',
+      details: 'Signed in via Bearer session',
+    });
+
+    res.json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      user: store.toPublicUser(user),
+    });
+  });
+
+  // HMAC-SHA256 Verified Webhook Receivers (fail closed when secret unset or signature invalid)
+  router.post('/webhooks/github', (req: AuthedRequest, res) => {
+    const secret = process.env.GITHUB_WEBHOOK_SECRET?.trim();
+    if (!secret) {
+      res.status(503).json({ error: 'GITHUB_WEBHOOK_SECRET is not configured on the server' });
+      return;
+    }
+    const signature = req.headers['x-hub-signature-256'];
+    const sigStr = Array.isArray(signature) ? signature[0] : signature;
+    const raw = req.rawBody ?? Buffer.from(JSON.stringify(req.body ?? {}), 'utf8');
+    if (!verifyHmacSha256Signature(raw, secret, sigStr, 'sha256=')) {
+      store.appendAudit({
+        actorUserId: 'webhook:github',
+        actorEmail: 'webhook@github.internal',
+        actorRole: 'observer',
+        action: 'webhook:github',
+        resourceType: 'webhook',
+        resourceId: 'github',
+        outcome: 'denied',
+        details: 'Rejected GitHub webhook with missing or invalid X-Hub-Signature-256',
+      });
+      res.status(401).json({ error: 'Invalid webhook signature' });
+      return;
+    }
+    const eventName = str(req.headers['x-github-event'], 80) || 'unknown';
+    const deliveryId = str(req.headers['x-github-delivery'], 80) || randomUUID().slice(0, 8);
+    // Mark matching Project Intelligence indexes as stale on push / pull_request merge events
+    const repoFullName = str(req.body?.repository?.full_name, 220).toLowerCase();
+    if (repoFullName && (eventName === 'push' || eventName === 'pull_request')) {
+      const state = store.getState();
+      for (const repo of state.repositories) {
+        if (repo.fullName.toLowerCase() === repoFullName && repo.indexStatus === 'indexed') {
+          repo.indexStatus = 'stale';
+        }
+      }
+      for (const idx of state.projectIndexes) {
+        if (idx.repositoryFullName.toLowerCase() === repoFullName && idx.status === 'indexed') {
+          idx.status = 'stale';
+        }
+      }
+    }
+    store.appendAudit({
+      actorUserId: 'webhook:github',
+      actorEmail: 'webhook@github.internal',
+      actorRole: 'devops',
+      action: 'webhook:github',
+      resourceType: 'webhook',
+      resourceId: deliveryId,
+      outcome: 'success',
+      details: `Verified GitHub webhook event "${eventName}" (delivery=${deliveryId}${repoFullName ? `, repo=${repoFullName}` : ''})`,
+    });
+    res.json({ ok: true, provider: 'github', event: eventName, deliveryId });
+  });
+
+  router.post('/webhooks/eros', (req: AuthedRequest, res) => {
+    const secret = process.env.EROS_WEBHOOK_SECRET?.trim();
+    if (!secret) {
+      res.status(503).json({ error: 'EROS_WEBHOOK_SECRET is not configured on the server' });
+      return;
+    }
+    const signature = req.headers['x-eros-signature-256'];
+    const sigStr = Array.isArray(signature) ? signature[0] : signature;
+    const raw = req.rawBody ?? Buffer.from(JSON.stringify(req.body ?? {}), 'utf8');
+    if (!verifyHmacSha256Signature(raw, secret, sigStr, 'sha256=')) {
+      store.appendAudit({
+        actorUserId: 'webhook:eros',
+        actorEmail: 'webhook@eros.internal',
+        actorRole: 'observer',
+        action: 'webhook:eros',
+        resourceType: 'webhook',
+        resourceId: 'eros',
+        outcome: 'denied',
+        details: 'Rejected EROS webhook with missing or invalid X-EROS-Signature-256',
+      });
+      res.status(401).json({ error: 'Invalid webhook signature' });
+      return;
+    }
+    const eventName = str(req.body?.event, 80) || 'eros.event';
+    store.appendAudit({
+      actorUserId: 'webhook:eros',
+      actorEmail: 'webhook@eros.internal',
+      actorRole: 'devops',
+      action: 'webhook:eros',
+      resourceType: 'webhook',
+      resourceId: randomUUID().slice(0, 8),
+      outcome: 'success',
+      details: `Verified EROS webhook event "${eventName}"`,
+    });
+    res.json({ ok: true, provider: 'eros', event: eventName });
+  });
+
+  // Everything below requires valid Bearer authentication.
+  router.use(authenticate);
+
+  router.post('/auth/logout', (req: AuthedRequest, res) => {
+    if (req.autcirToken) sessions.revoke(req.autcirToken);
+    if (req.autcirUser) {
+      store.appendAudit({
+        actorUserId: req.autcirUser.id,
+        actorEmail: req.autcirUser.email,
+        actorRole: req.autcirUser.role,
+        action: 'auth:logout',
+        resourceType: 'session',
+        resourceId: req.autcirUser.id,
+        outcome: 'success',
+        details: 'Signed out and revoked session token',
+      });
+    }
+    res.json({ ok: true });
+  });
+
+  router.get('/auth/me', (req: AuthedRequest, res) => {
+    const state = store.getState();
+    res.json({
+      user: store.toPublicUser(req.autcirUser!),
+      organization: state.organization,
+      teams: state.teams,
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Overview Aggregation (Scoped to Accessible Projects)
+  // ---------------------------------------------------------------------------
+
+  router.get('/overview', requirePerm('read', 'overview'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    const state = store.getState();
+    const visibleProjects = state.projects.filter((p) => canAccessProject(user, p));
+    const visibleRepos = state.repositories.filter((r) => canAccessProjectId(user, r.projectId));
+    const visibleTasks = state.tasks.filter((t) => canAccessProjectId(user, t.projectId));
+    const visibleRuns = state.runs.filter((r) => canAccessProjectId(user, r.projectId));
+    const visibleApprovals = state.approvals.filter((a) => canAccessProjectId(user, a.projectId));
+    const visibleIncidents = state.incidents.filter((i) => canAccessProjectId(user, i.projectId));
+    const visibleNotifications = state.notifications.filter((n) => canAccessProjectId(user, n.projectId));
+
+    const openPullRequests: OverviewSummary['openPullRequests'] = [];
+    const recentDeployments: OverviewSummary['recentDeployments'] = [];
+    let failedWorkflows = 0;
+
+    for (const repo of visibleRepos) {
+      if (!repo.snapshot) continue;
+      for (const pr of repo.snapshot.pullRequests) {
+        if (pr.state === 'open') {
+          openPullRequests.push({ ...pr, repoFullName: repo.fullName, repositoryId: repo.id });
+        }
+      }
+      for (const wf of repo.snapshot.workflowRuns) {
+        recentDeployments.push({ ...wf, repoFullName: repo.fullName, repositoryId: repo.id });
+        if (wf.conclusion === 'failure' || wf.conclusion === 'timed_out') failedWorkflows += 1;
+      }
+    }
+
+    openPullRequests.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    recentDeployments.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+    const pendingApprovals = visibleApprovals.filter((a) => a.status === 'pending');
+    const activeIncidents = visibleIncidents.filter((i) => i.status !== 'resolved');
+    const blockedTasks = visibleTasks.filter((t) => t.status === 'blocked');
+
+    const summary: OverviewSummary = {
+      counts: {
+        activeProjects: visibleProjects.filter((p) => p.status === 'active').length,
+        connectedRepositories: visibleRepos.length,
+        openTasks: visibleTasks.filter((t) => t.status !== 'done').length,
+        blockedTasks: blockedTasks.length,
+        activeRuns: visibleRuns.filter((r) => r.status === 'running' || r.status === 'queued' || r.status === 'awaiting_approval').length,
+        failedRuns: visibleRuns.filter((r) => r.status === 'failed').length,
+        pendingApprovals: pendingApprovals.length,
+        openPullRequests: openPullRequests.length,
+        failedWorkflows,
+        activeIncidents: activeIncidents.length,
+        unreadNotifications: visibleNotifications.filter((n) => !n.read && !n.archived).length,
+      },
+      integrations: store.getPublicIntegrations(),
+      pendingApprovals: pendingApprovals.slice(0, 8),
+      activeIncidents: activeIncidents.slice(0, 6),
+      recentRuns: visibleRuns.slice(0, 8),
+      blockedTasks: blockedTasks.slice(0, 8),
+      openPullRequests: openPullRequests.slice(0, 10),
+      recentDeployments: recentDeployments.slice(0, 10),
+      recentAudit: hasPermission(user.role, 'audit:read') ? state.auditLogs.slice(0, 10) : [],
+    };
+
+    res.json(summary);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Projects (with Resource-Level Membership Enforcement)
+  // ---------------------------------------------------------------------------
+
+  router.get('/projects', requirePerm('read', 'project'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    res.json({ projects: store.getState().projects.filter((p) => canAccessProject(user, p)) });
+  });
+
+  router.get('/projects/:id', requirePerm('read', 'project'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const project = store.getState().projects.find((p) => p.id === id);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+    if (!canAccessProject(req.autcirUser!, project)) {
+      denyProjectAccess(req.autcirUser!, res, 'project', project.id, project.id);
+      return;
+    }
+    res.json({ project });
+  });
+
+  router.post('/projects', requirePerm('projects:write', 'project'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    const name = str(req.body?.name, 100);
+    const keyRaw = str(req.body?.key, 12).toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const description = str(req.body?.description, 1000);
+    const environment =
+      req.body?.environment === 'production' || req.body?.environment === 'staging' || req.body?.environment === 'development'
+        ? req.body.environment
+        : 'production';
+
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Project name must be at least 2 characters' });
+      return;
+    }
+    const key = keyRaw || name.slice(0, 4).toUpperCase().replace(/[^A-Z0-9]/g, '') || 'PRJ';
+    const ts = nowIso();
+    const extraMembers = Array.isArray(req.body?.memberIds)
+      ? req.body.memberIds.filter((id: unknown): id is string => typeof id === 'string')
+      : [];
+    const memberIds = Array.from(new Set([user.id, ...extraMembers]));
+    const project: Project = {
+      id: `prj-${randomUUID().slice(0, 8)}`,
+      organizationId: store.getState().organization.id,
+      key,
+      name,
+      description,
+      status: 'active',
+      environment,
+      ownerId: user.id,
+      memberIds,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    store.getState().projects.unshift(project);
+    store.appendAudit({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'project:create',
+      resourceType: 'project',
+      resourceId: project.id,
+      outcome: 'success',
+      details: `Created project ${project.key} (${project.name})`,
+    });
+    res.status(201).json({ project });
+  });
+
+  router.patch('/projects/:id', requirePerm('projects:write', 'project'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const project = store.getState().projects.find((p) => p.id === id);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+    if (!canAccessProject(req.autcirUser!, project)) {
+      denyProjectAccess(req.autcirUser!, res, 'project', project.id, project.id);
+      return;
+    }
+    if (typeof req.body?.name === 'string' && req.body.name.trim().length >= 2) project.name = str(req.body.name, 100);
+    if (typeof req.body?.description === 'string') project.description = str(req.body.description, 1000);
+    if (req.body?.status === 'active' || req.body?.status === 'paused' || req.body?.status === 'archived') {
+      project.status = req.body.status;
+    }
+    if (req.body?.environment === 'production' || req.body?.environment === 'staging' || req.body?.environment === 'development') {
+      project.environment = req.body.environment;
+    }
+    project.updatedAt = nowIso();
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'project:update',
+      resourceType: 'project',
+      resourceId: project.id,
+      outcome: 'success',
+      details: `Updated project ${project.key} (status=${project.status}, env=${project.environment})`,
+    });
+    res.json({ project });
+  });
+
+  router.post('/projects/:id/members', requirePerm('projects:write', 'project'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const state = store.getState();
+    const project = state.projects.find((p) => p.id === id);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+    if (!canAccessProject(req.autcirUser!, project)) {
+      denyProjectAccess(req.autcirUser!, res, 'project', project.id, project.id);
+      return;
+    }
+    const targetUserId = str(req.body?.userId, 64);
+    const targetUser = state.users.find((u) => u.id === targetUserId);
+    if (!targetUser) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    if (!project.memberIds.includes(targetUser.id)) {
+      project.memberIds.push(targetUser.id);
+      project.updatedAt = nowIso();
+    }
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'project:member_add',
+      resourceType: 'project',
+      resourceId: project.id,
+      outcome: 'success',
+      details: `Assigned ${targetUser.email} to project ${project.key}`,
+    });
+    res.json({ project });
+  });
+
+  router.delete('/projects/:id/members/:userId', requirePerm('projects:write', 'project'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const targetUserId = paramStr(req.params.userId);
+    const project = store.getState().projects.find((p) => p.id === id);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+    if (!canAccessProject(req.autcirUser!, project)) {
+      denyProjectAccess(req.autcirUser!, res, 'project', project.id, project.id);
+      return;
+    }
+    if (project.ownerId === targetUserId) {
+      res.status(400).json({ error: 'Cannot remove the project owner' });
+      return;
+    }
+    project.memberIds = project.memberIds.filter((m) => m !== targetUserId);
+    project.updatedAt = nowIso();
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'project:member_remove',
+      resourceType: 'project',
+      resourceId: project.id,
+      outcome: 'success',
+      details: `Removed user ${targetUserId} from project ${project.key}`,
+    });
+    res.json({ project });
+  });
+
+  router.delete('/projects/:id', requirePerm('projects:write', 'project'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const state = store.getState();
+    const idx = state.projects.findIndex((p) => p.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+    const project = state.projects[idx];
+    if (!canAccessProject(req.autcirUser!, project)) {
+      denyProjectAccess(req.autcirUser!, res, 'project', project.id, project.id);
+      return;
+    }
+    state.projects.splice(idx, 1);
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'project:delete',
+      resourceType: 'project',
+      resourceId: project.id,
+      outcome: 'success',
+      details: `Deleted project ${project.key} (${project.name})`,
+    });
+    res.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Repositories (Live GitHub REST API Sync + Project Scope Enforcement)
+  // ---------------------------------------------------------------------------
+
+  router.get('/repositories', requirePerm('read', 'repository'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    res.json({ repositories: store.getState().repositories.filter((r) => canAccessProjectId(user, r.projectId)) });
+  });
+
+  router.get('/repositories/:id', requirePerm('read', 'repository'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const repo = store.getState().repositories.find((r) => r.id === id);
+    if (!repo) {
+      res.status(404).json({ error: 'Repository not found' });
+      return;
+    }
+    if (!canAccessProjectId(req.autcirUser!, repo.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'repository', repo.id, repo.projectId);
+      return;
+    }
+    res.json({ repository: repo });
+  });
+
+  router.post('/repositories', requirePerm('repos:write', 'repository'), async (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    const slug = validateGitHubRepoSlug(str(req.body?.fullName, 220));
+    const projectId = str(req.body?.projectId, 64);
+
+    if (!slug) {
+      res.status(400).json({ error: 'Valid GitHub repository (owner/repo) is required' });
+      return;
+    }
+    const state = store.getState();
+    const project = state.projects.find((p) => p.id === projectId);
+    if (!project) {
+      res.status(400).json({ error: 'Select an existing project to attach this repository' });
+      return;
+    }
+    if (!canAccessProject(user, project)) {
+      denyProjectAccess(user, res, 'repository', slug.fullName, project.id);
+      return;
+    }
+    if (state.repositories.some((r) => r.fullName.toLowerCase() === slug.fullName.toLowerCase())) {
+      res.status(409).json({ error: `Repository ${slug.fullName} is already connected` });
+      return;
+    }
+
+    const token = store.getIntegrationSecret('github');
+    const sync = await syncGitHubRepository(slug.fullName, token);
+    const ts = nowIso();
+    const safeSyncErr = sync.error ? redactSecrets(sync.error) : undefined;
+
+    const repo: Repository = {
+      id: `repo-${randomUUID().slice(0, 8)}`,
+      projectId: project.id,
+      provider: 'github',
+      owner: slug.owner,
+      name: slug.name,
+      fullName: slug.fullName,
+      defaultBranch: sync.defaultBranch || 'main',
+      visibility: sync.visibility || 'public',
+      url: sync.htmlUrl || `https://github.com/${slug.fullName}`,
+      syncStatus: sync.ok ? 'synced' : 'error',
+      lastSyncedAt: sync.ok ? ts : undefined,
+      lastSyncError: sync.ok ? undefined : safeSyncErr,
+      rateLimitRemaining: sync.rateLimitRemaining,
+      snapshot: sync.snapshot ?? null,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+
+    state.repositories.unshift(repo);
+    const ghInt = state.integrations.find((i) => i.id === 'github');
+    if (ghInt && sync.rateLimitRemaining !== undefined) {
+      ghInt.rateLimitRemaining = sync.rateLimitRemaining;
+      ghInt.lastCheckedAt = ts;
+    }
+
+    store.appendAudit({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'repository:connect',
+      resourceType: 'repository',
+      resourceId: repo.id,
+      outcome: sync.ok ? 'success' : 'error',
+      details: sync.ok
+        ? `Connected and synced GitHub repository ${repo.fullName}`
+        : `Connected ${repo.fullName} with sync error: ${safeSyncErr}`,
+    });
+
+    if (sync.ok && sync.snapshot) {
+      const failedWf = sync.snapshot.workflowRuns.filter((w) => w.conclusion === 'failure');
+      if (failedWf.length > 0) {
+        store.addNotification({
+          source: 'cicd',
+          severity: 'warning',
+          title: `${failedWf.length} failed workflow run(s) in ${repo.fullName}`,
+          body: `Latest failing workflow: ${failedWf[0].name} on branch ${failedWf[0].branch}`,
+          projectId: repo.projectId,
+          entityType: 'repository',
+          entityId: repo.id,
+          mentionedUserIds: [],
+        });
+      }
+    }
+
+    res.status(201).json({ repository: repo });
+  });
+
+  router.post('/repositories/:id/sync', requirePerm('repos:sync', 'repository'), async (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const repo = store.getState().repositories.find((r) => r.id === id);
+    if (!repo) {
+      res.status(404).json({ error: 'Repository not found' });
+      return;
+    }
+    if (!canAccessProjectId(req.autcirUser!, repo.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'repository', repo.id, repo.projectId);
+      return;
+    }
+    const token = store.getIntegrationSecret('github');
+    const sync = await syncGitHubRepository(repo.fullName, token);
+    const ts = nowIso();
+    repo.syncStatus = sync.ok ? 'synced' : 'error';
+    repo.updatedAt = ts;
+    if (sync.rateLimitRemaining !== undefined) repo.rateLimitRemaining = sync.rateLimitRemaining;
+    if (sync.ok && sync.snapshot) {
+      repo.snapshot = sync.snapshot;
+      repo.defaultBranch = sync.defaultBranch || repo.defaultBranch;
+      repo.visibility = sync.visibility || repo.visibility;
+      repo.lastSyncedAt = ts;
+      repo.lastSyncError = undefined;
+    } else {
+      repo.lastSyncError = redactSecrets(sync.error || 'Sync failed');
+    }
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'repository:sync',
+      resourceType: 'repository',
+      resourceId: repo.id,
+      outcome: sync.ok ? 'success' : 'error',
+      details: sync.ok ? `Synced live GitHub data for ${repo.fullName}` : `Sync failed for ${repo.fullName}: ${repo.lastSyncError}`,
+    });
+    res.json({ repository: repo });
+  });
+
+  router.delete('/repositories/:id', requirePerm('repos:write', 'repository'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const state = store.getState();
+    const idx = state.repositories.findIndex((r) => r.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Repository not found' });
+      return;
+    }
+    const repo = state.repositories[idx];
+    if (!canAccessProjectId(req.autcirUser!, repo.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'repository', repo.id, repo.projectId);
+      return;
+    }
+    state.repositories.splice(idx, 1);
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'repository:disconnect',
+      resourceType: 'repository',
+      resourceId: repo.id,
+      outcome: 'success',
+      details: `Disconnected repository ${repo.fullName}`,
+    });
+    res.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Engineering Tasks (with Project Scope Enforcement)
+  // ---------------------------------------------------------------------------
+
+  router.get('/tasks', requirePerm('read', 'task'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    res.json({ tasks: store.getState().tasks.filter((t) => canAccessProjectId(user, t.projectId)) });
+  });
+
+  router.get('/tasks/:id', requirePerm('read', 'task'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const task = store.getState().tasks.find((t) => t.id === id);
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    if (!canAccessProjectId(req.autcirUser!, task.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'task', task.id, task.projectId);
+      return;
+    }
+    res.json({ task });
+  });
+
+  router.post('/tasks', requirePerm('tasks:write', 'task'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    const title = str(req.body?.title, 200);
+    const projectId = str(req.body?.projectId, 64);
+    const state = store.getState();
+    const project = state.projects.find((p) => p.id === projectId);
+
+    if (title.length < 2) {
+      res.status(400).json({ error: 'Task title must be at least 2 characters' });
+      return;
+    }
+    if (!project) {
+      res.status(400).json({ error: 'Valid projectId is required' });
+      return;
+    }
+    if (!canAccessProject(user, project)) {
+      denyProjectAccess(user, res, 'task', 'new', project.id);
+      return;
+    }
+
+    const status: TaskStatus = VALID_TASK_STATUSES.includes(req.body?.status) ? req.body.status : 'todo';
+    const priority: TaskPriority = VALID_TASK_PRIORITIES.includes(req.body?.priority) ? req.body.priority : 'medium';
+    const ts = nowIso();
+    const key = store.nextTaskKey(project.key);
+    const task: Task = {
+      id: `tsk-${randomUUID().slice(0, 8)}`,
+      key,
+      title,
+      description: str(req.body?.description, 4000),
+      projectId: project.id,
+      repositoryId: str(req.body?.repositoryId, 64) || undefined,
+      status,
+      priority,
+      assigneeUserId: str(req.body?.assigneeUserId, 64) || undefined,
+      assigneeAgentId: str(req.body?.assigneeAgentId, 64) || undefined,
+      dependencyTaskIds: Array.isArray(req.body?.dependencyTaskIds)
+        ? req.body.dependencyTaskIds.filter((x: unknown): x is string => typeof x === 'string').slice(0, 20)
+        : [],
+      blockedReason: status === 'blocked' ? str(req.body?.blockedReason, 400) || undefined : undefined,
+      blockedBy: status === 'blocked' ? str(req.body?.blockedBy, 120) || undefined : undefined,
+      dueDate: str(req.body?.dueDate, 40) || undefined,
+      linkedPrUrl: sanitizeHttpUrl(str(req.body?.linkedPrUrl, 300)),
+      linkedRunIds: [],
+      evidence: [],
+      events: [{ id: `tev-${randomUUID().slice(0, 6)}`, timestamp: ts, actor: user.name, summary: `Created task ${key}` }],
+      createdBy: user.id,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    state.tasks.unshift(task);
+    store.appendAudit({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'task:create',
+      resourceType: 'task',
+      resourceId: task.id,
+      outcome: 'success',
+      details: `Created engineering task ${task.key}: ${task.title}`,
+    });
+    if (task.assigneeUserId && task.assigneeUserId !== user.id) {
+      store.addNotification({
+        source: 'system',
+        severity: task.priority === 'critical' ? 'critical' : 'info',
+        title: `Assigned ${task.key}: ${task.title}`,
+        body: `Assigned by ${user.name} (${task.priority} priority)`,
+        projectId: task.projectId,
+        entityType: 'task',
+        entityId: task.id,
+        assignedUserId: task.assigneeUserId,
+        mentionedUserIds: [],
+      });
+    }
+    res.status(201).json({ task });
+  });
+
+  router.patch('/tasks/:id', requirePerm('tasks:write', 'task'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const task = store.getState().tasks.find((t) => t.id === id);
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    if (!canAccessProjectId(req.autcirUser!, task.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'task', task.id, task.projectId);
+      return;
+    }
+    const changes: string[] = [];
+    if (typeof req.body?.title === 'string' && req.body.title.trim().length >= 2) {
+      task.title = str(req.body.title, 200);
+      changes.push('title');
+    }
+    if (typeof req.body?.description === 'string') {
+      task.description = str(req.body.description, 4000);
+    }
+    if (VALID_TASK_STATUSES.includes(req.body?.status) && req.body.status !== task.status) {
+      changes.push(`status ${task.status} -> ${req.body.status}`);
+      task.status = req.body.status;
+    }
+    if (VALID_TASK_PRIORITIES.includes(req.body?.priority) && req.body.priority !== task.priority) {
+      changes.push(`priority ${task.priority} -> ${req.body.priority}`);
+      task.priority = req.body.priority;
+    }
+    if ('assigneeUserId' in (req.body ?? {})) {
+      task.assigneeUserId = str(req.body.assigneeUserId, 64) || undefined;
+    }
+    if ('assigneeAgentId' in (req.body ?? {})) {
+      task.assigneeAgentId = str(req.body.assigneeAgentId, 64) || undefined;
+    }
+    if ('blockedReason' in (req.body ?? {})) {
+      task.blockedReason = str(req.body.blockedReason, 400) || undefined;
+    }
+    if ('blockedBy' in (req.body ?? {})) {
+      task.blockedBy = str(req.body.blockedBy, 120) || undefined;
+    }
+    if ('dueDate' in (req.body ?? {})) {
+      task.dueDate = str(req.body.dueDate, 40) || undefined;
+    }
+    if ('linkedPrUrl' in (req.body ?? {})) {
+      task.linkedPrUrl = sanitizeHttpUrl(str(req.body.linkedPrUrl, 300));
+    }
+    if (typeof req.body?.addEvidence === 'string' && req.body.addEvidence.trim()) {
+      task.evidence.push(str(req.body.addEvidence, 500));
+      changes.push('evidence added');
+    }
+
+    const ts = nowIso();
+    task.updatedAt = ts;
+    if (changes.length > 0) {
+      task.events.unshift({
+        id: `tev-${randomUUID().slice(0, 6)}`,
+        timestamp: ts,
+        actor: req.autcirUser!.name,
+        summary: changes.join(', '),
+      });
+    }
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'task:update',
+      resourceType: 'task',
+      resourceId: task.id,
+      outcome: 'success',
+      details: `Updated ${task.key}: ${changes.join(', ') || 'metadata'}`,
+    });
+    res.json({ task });
+  });
+
+  router.delete('/tasks/:id', requirePerm('tasks:write', 'task'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const state = store.getState();
+    const idx = state.tasks.findIndex((t) => t.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    const task = state.tasks[idx];
+    if (!canAccessProjectId(req.autcirUser!, task.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'task', task.id, task.projectId);
+      return;
+    }
+    state.tasks.splice(idx, 1);
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'task:delete',
+      resourceType: 'task',
+      resourceId: task.id,
+      outcome: 'success',
+      details: `Deleted task ${task.key}: ${task.title}`,
+    });
+    res.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Agents Registry & Runs Supervision
+  // ---------------------------------------------------------------------------
+
+  router.get('/agents', requirePerm('read', 'agent'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    res.json({ agents: store.getState().agents.filter((a) => canAccessProjectId(user, a.assignedProjectId)) });
+  });
+
+  router.post('/agents', requirePerm('runs:manage', 'agent'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    const name = str(req.body?.name, 100);
+    const provider: AgentProvider = VALID_AGENT_PROVIDERS.includes(req.body?.provider) ? req.body.provider : 'openhands';
+    const type: AgentType = VALID_AGENT_TYPES.includes(req.body?.type) ? req.body.type : 'coding';
+    const model = str(req.body?.model, 100) || 'unspecified';
+    const endpointRaw = str(req.body?.endpointUrl, 300);
+    const assignedProjectId = str(req.body?.assignedProjectId, 64) || undefined;
+
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Agent name must be at least 2 characters' });
+      return;
+    }
+    if (assignedProjectId && !canAccessProjectId(user, assignedProjectId)) {
+      denyProjectAccess(user, res, 'agent', 'new', assignedProjectId);
+      return;
+    }
+    if (endpointRaw) {
+      const check = validateExternalUrl(endpointRaw);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+    }
+
+    const integration = store.getState().integrations.find((i) => i.id === provider);
+    const isNotImpl = provider === 'claude_code' || provider === 'codex' || integration?.status === 'not_implemented';
+    const ts = nowIso();
+    const agent: Agent = {
+      id: `agt-${randomUUID().slice(0, 8)}`,
+      name,
+      type,
+      provider,
+      adapterStatus: integration?.status ?? 'unconfigured',
+      model,
+      capabilities: Array.isArray(req.body?.capabilities)
+        ? req.body.capabilities.filter((x: unknown): x is string => typeof x === 'string').slice(0, 12)
+        : ['supervision'],
+      supportedTools: Array.isArray(req.body?.supportedTools)
+        ? req.body.supportedTools.filter((x: unknown): x is string => typeof x === 'string').slice(0, 20)
+        : [],
+      assignedVerticalIds: Array.isArray(req.body?.assignedVerticalIds)
+        ? req.body.assignedVerticalIds.filter((x: unknown): x is string => typeof x === 'string').slice(0, 12)
+        : [],
+      projectPermissions: Array.isArray(req.body?.projectPermissions)
+        ? req.body.projectPermissions.filter((x: unknown): x is string => typeof x === 'string').slice(0, 20)
+        : assignedProjectId
+          ? [assignedProjectId]
+          : [],
+      repositoryPermissions: Array.isArray(req.body?.repositoryPermissions)
+        ? req.body.repositoryPermissions.filter((x: unknown): x is string => typeof x === 'string').slice(0, 30)
+        : [],
+      availability: isNotImpl ? 'not_implemented' : integration?.status === 'connected' ? 'available' : 'offline',
+      usage: { totalTokens: 0, totalInputTokens: 0, totalOutputTokens: 0 },
+      status: integration?.status === 'connected' ? 'idle' : 'offline',
+      assignedProjectId,
+      assignedTaskId: str(req.body?.assignedTaskId, 64) || undefined,
+      endpointUrl: endpointRaw || integration?.endpointUrl,
+      totalCostUsd: 0,
+      totalRuns: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    store.getState().agents.unshift(agent);
+    store.appendAudit({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'agent:register',
+      resourceType: 'agent',
+      resourceId: agent.id,
+      outcome: 'success',
+      details: `Registered agent "${agent.name}" (provider=${agent.provider}, adapterStatus=${agent.adapterStatus}, verticals=${agent.assignedVerticalIds.join(',') || 'none'})`,
+    });
+    res.status(201).json({ agent });
+  });
+
+  router.patch('/agents/:id', requirePerm('runs:manage', 'agent'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const agent = store.getState().agents.find((a) => a.id === id);
+    if (!agent) {
+      res.status(404).json({ error: 'Agent not found' });
+      return;
+    }
+    if (!canAccessProjectId(req.autcirUser!, agent.assignedProjectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'agent', agent.id, agent.assignedProjectId);
+      return;
+    }
+    if (typeof req.body?.name === 'string' && req.body.name.trim().length >= 2) agent.name = str(req.body.name, 100);
+    if (typeof req.body?.model === 'string' && req.body.model.trim()) agent.model = str(req.body.model, 100);
+    if (Array.isArray(req.body?.supportedTools)) {
+      agent.supportedTools = req.body.supportedTools.filter((x: unknown): x is string => typeof x === 'string').slice(0, 20);
+    }
+    if (Array.isArray(req.body?.assignedVerticalIds)) {
+      agent.assignedVerticalIds = req.body.assignedVerticalIds.filter((x: unknown): x is string => typeof x === 'string').slice(0, 12);
+    }
+    if (Array.isArray(req.body?.projectPermissions)) {
+      agent.projectPermissions = req.body.projectPermissions.filter((x: unknown): x is string => typeof x === 'string').slice(0, 20);
+    }
+    if (Array.isArray(req.body?.repositoryPermissions)) {
+      agent.repositoryPermissions = req.body.repositoryPermissions.filter((x: unknown): x is string => typeof x === 'string').slice(0, 30);
+    }
+    if (
+      req.body?.availability === 'available' ||
+      req.body?.availability === 'busy' ||
+      req.body?.availability === 'degraded' ||
+      req.body?.availability === 'offline'
+    ) {
+      if (agent.provider !== 'claude_code' && agent.provider !== 'codex') {
+        agent.availability = req.body.availability;
+      }
+    }
+    agent.updatedAt = nowIso();
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'agent:update',
+      resourceType: 'agent',
+      resourceId: agent.id,
+      outcome: 'success',
+      details: `Updated agent "${agent.name}" (verticals=${agent.assignedVerticalIds.join(',') || 'none'}, availability=${agent.availability})`,
+    });
+    res.json({ agent });
+  });
+
+  router.delete('/agents/:id', requirePerm('runs:manage', 'agent'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const state = store.getState();
+    const idx = state.agents.findIndex((a) => a.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Agent not found' });
+      return;
+    }
+    const agent = state.agents[idx];
+    if (!canAccessProjectId(req.autcirUser!, agent.assignedProjectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'agent', agent.id, agent.assignedProjectId);
+      return;
+    }
+    state.agents.splice(idx, 1);
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'agent:delete',
+      resourceType: 'agent',
+      resourceId: agent.id,
+      outcome: 'success',
+      details: `Removed agent "${agent.name}" (${agent.provider})`,
+    });
+    res.json({ ok: true });
+  });
+
+  router.get('/runs', requirePerm('read', 'run'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    res.json({ runs: store.getState().runs.filter((r) => canAccessProjectId(user, r.projectId)) });
+  });
+
+  router.get('/runs/:id', requirePerm('read', 'run'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const run = store.getState().runs.find((r) => r.id === id);
+    if (!run) {
+      res.status(404).json({ error: 'Run not found' });
+      return;
+    }
+    if (!canAccessProjectId(req.autcirUser!, run.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'run', run.id, run.projectId);
+      return;
+    }
+    res.json({ run });
+  });
+
+  router.post('/runs', requirePerm('runs:manage', 'run'), async (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    const state = store.getState();
+    const agentId = str(req.body?.agentId, 64);
+    const summary = str(req.body?.summary, 600);
+    const agent = state.agents.find((a) => a.id === agentId);
+
+    if (!agent) {
+      res.status(400).json({ error: 'Select a registered agent first' });
+      return;
+    }
+    if (summary.length < 3) {
+      res.status(400).json({ error: 'Run objective / prompt summary is required' });
+      return;
+    }
+    if (agent.provider === 'claude_code' || agent.provider === 'codex') {
+      res.status(501).json({
+        error: `Adapter "${agent.provider}" is currently NOT IMPLEMENTED. Configure OpenHands Agent Server or EROS Control Plane to execute runs.`,
+      });
+      return;
+    }
+
+    const repo = state.repositories.find((r) => r.id === str(req.body?.repositoryId, 64));
+    const targetProjectId = str(req.body?.projectId, 64) || agent.assignedProjectId || repo?.projectId;
+    if (targetProjectId && !canAccessProjectId(user, targetProjectId)) {
+      denyProjectAccess(user, res, 'run', 'new', targetProjectId);
+      return;
+    }
+
+    const branch = str(req.body?.branch, 120) || repo?.defaultBranch;
+    const taskId = str(req.body?.taskId, 64) || undefined;
+    const ts = nowIso();
+
+    let status: RunStatus = 'queued';
+    let externalRunId: string | undefined;
+    let workspaceUrl: string | undefined;
+    const events: AgentRun['events'] = [
+      { id: `rev-${randomUUID().slice(0, 6)}`, timestamp: ts, level: 'info', step: 'dispatch', message: `Run requested by ${user.name}` },
+    ];
+    const logs: string[] = [`[${ts}] Dispatching via provider=${agent.provider}`];
+
+    if (agent.provider === 'openhands') {
+      const ohInt = state.integrations.find((i) => i.id === 'openhands');
+      const endpoint = agent.endpointUrl || ohInt?.endpointUrl;
+      const apiKey = store.getIntegrationSecret('openhands');
+      if (!endpoint) {
+        status = 'failed';
+        events.push({
+          id: `rev-${randomUUID().slice(0, 6)}`,
+          timestamp: nowIso(),
+          level: 'error',
+          step: 'adapter',
+          message: 'OpenHands Agent Server URL is unconfigured. Configure it in Team & Integrations before dispatching.',
+        });
+        logs.push('ERROR: OpenHands endpoint URL not configured.');
+      } else {
+        const dispatch = await dispatchOpenHandsRun(endpoint, apiKey, {
+          prompt: summary,
+          repository: repo?.fullName,
+          branch,
+        });
+        if (dispatch.ok) {
+          status = 'running';
+          externalRunId = dispatch.externalRunId;
+          workspaceUrl = dispatch.workspaceUrl;
+          events.push({
+            id: `rev-${randomUUID().slice(0, 6)}`,
+            timestamp: nowIso(),
+            level: 'info',
+            step: 'openhands',
+            message: `Accepted by OpenHands Agent Server (externalId=${externalRunId || 'assigned'})`,
+          });
+          logs.push(`OpenHands run started: ${workspaceUrl || externalRunId || 'active'}`);
+        } else {
+          status = 'failed';
+          const safeErr = redactSecrets(dispatch.error || 'OpenHands dispatch failed');
+          events.push({
+            id: `rev-${randomUUID().slice(0, 6)}`,
+            timestamp: nowIso(),
+            level: 'error',
+            step: 'openhands',
+            message: safeErr,
+          });
+          logs.push(`ERROR: ${safeErr}`);
+        }
+      }
+    } else if (agent.provider === 'eros') {
+      const erosInt = state.integrations.find((i) => i.id === 'eros');
+      if (!erosInt?.endpointUrl) {
+        status = 'awaiting_approval';
+        events.push({
+          id: `rev-${randomUUID().slice(0, 6)}`,
+          timestamp: nowIso(),
+          level: 'warn',
+          step: 'eros',
+          message: 'EROS Control Plane endpoint is unconfigured; run queued locally awaiting configuration or human sign-off.',
+        });
+      }
+    }
+
+    const run: AgentRun = {
+      id: `run-${randomUUID().slice(0, 8)}`,
+      externalRunId,
+      projectId: targetProjectId,
+      repositoryId: repo?.id,
+      branch,
+      agentId: agent.id,
+      taskId,
+      provider: agent.provider,
+      status,
+      summary,
+      startedAt: ts,
+      endedAt: status === 'failed' ? nowIso() : undefined,
+      durationMs: status === 'failed' ? 0 : undefined,
+      costUsd: 0,
+      workspaceUrl,
+      events,
+      logs,
+      evidence: [],
+      triggeredBy: user.email,
+    };
+
+    state.runs.unshift(run);
+    agent.totalRuns += 1;
+    agent.currentRunId = status === 'running' ? run.id : undefined;
+    agent.status = status === 'running' ? 'running' : status === 'failed' ? 'error' : 'awaiting_approval';
+    agent.lastActivityAt = ts;
+    agent.lastError = status === 'failed' ? redactSecrets(events[events.length - 1]?.message || '') : undefined;
+    agent.updatedAt = ts;
+
+    if (taskId) {
+      const task = state.tasks.find((t) => t.id === taskId);
+      if (task && canAccessProjectId(user, task.projectId) && !task.linkedRunIds.includes(run.id)) {
+        task.linkedRunIds.unshift(run.id);
+      }
+    }
+
+    if (status === 'failed') {
+      store.addNotification({
+        source: 'agent',
+        severity: 'critical',
+        title: `Run ${run.id} failed (${agent.name})`,
+        body: agent.lastError || 'Execution dispatch failed',
+        projectId: run.projectId,
+        entityType: 'run',
+        entityId: run.id,
+        mentionedUserIds: [],
+      });
+    }
+
+    store.appendAudit({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'run:dispatch',
+      resourceType: 'run',
+      resourceId: run.id,
+      outcome: status === 'failed' ? 'error' : 'success',
+      details: `Dispatched run ${run.id} to ${agent.name} (${agent.provider}) -> status=${status}`,
+    });
+
+    res.status(201).json({ run });
+  });
+
+  router.post('/runs/:id/stop', requirePerm('runs:manage', 'run'), async (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const state = store.getState();
+    const run = state.runs.find((r) => r.id === id);
+    if (!run) {
+      res.status(404).json({ error: 'Run not found' });
+      return;
+    }
+    if (!canAccessProjectId(req.autcirUser!, run.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'run', run.id, run.projectId);
+      return;
+    }
+
+    if (run.provider === 'openhands' && run.externalRunId) {
+      const ohInt = state.integrations.find((i) => i.id === 'openhands');
+      if (ohInt?.endpointUrl) {
+        await stopOpenHandsRun(ohInt.endpointUrl, store.getIntegrationSecret('openhands'), run.externalRunId);
+      }
+    }
+
+    const ts = nowIso();
+    run.status = 'stopped';
+    run.endedAt = ts;
+    run.durationMs = Math.max(0, new Date(ts).getTime() - new Date(run.startedAt).getTime());
+    run.events.unshift({
+      id: `rev-${randomUUID().slice(0, 6)}`,
+      timestamp: ts,
+      level: 'warn',
+      step: 'stop',
+      message: `Stopped by ${req.autcirUser!.name}`,
+    });
+
+    const agent = state.agents.find((a) => a.id === run.agentId);
+    if (agent && agent.currentRunId === run.id) {
+      agent.currentRunId = undefined;
+      agent.status = 'idle';
+      agent.updatedAt = ts;
+    }
+
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'run:stop',
+      resourceType: 'run',
+      resourceId: run.id,
+      outcome: 'success',
+      details: `Stopped agent run ${run.id}`,
+    });
+    res.json({ run });
+  });
+
+  router.patch('/runs/:id', requirePerm('runs:manage', 'run'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const run = store.getState().runs.find((r) => r.id === id);
+    if (!run) {
+      res.status(404).json({ error: 'Run not found' });
+      return;
+    }
+    if (!canAccessProjectId(req.autcirUser!, run.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'run', run.id, run.projectId);
+      return;
+    }
+    if (VALID_RUN_STATUSES.includes(req.body?.status)) {
+      run.status = req.body.status;
+      if (run.status === 'succeeded' || run.status === 'failed' || run.status === 'stopped') {
+        run.endedAt = nowIso();
+        run.durationMs = Math.max(0, new Date(run.endedAt).getTime() - new Date(run.startedAt).getTime());
+      }
+    }
+    if (typeof req.body?.prUrl === 'string') {
+      run.prUrl = sanitizeHttpUrl(req.body.prUrl);
+    }
+    if (typeof req.body?.note === 'string' && req.body.note.trim()) {
+      run.events.unshift({
+        id: `rev-${randomUUID().slice(0, 6)}`,
+        timestamp: nowIso(),
+        level: 'info',
+        message: redactSecrets(str(req.body.note, 500)),
+      });
+    }
+    store.save();
+    res.json({ run });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Human-in-the-Loop Approvals (Backend RBAC + Project Scope Enforced)
+  // ---------------------------------------------------------------------------
+
+  router.get('/approvals', requirePerm('read', 'approval'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    res.json({ approvals: store.getState().approvals.filter((a) => canAccessProjectId(user, a.projectId)) });
+  });
+
+  router.get('/approvals/:id', requirePerm('read', 'approval'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const approval = store.getState().approvals.find((a) => a.id === id);
+    if (!approval) {
+      res.status(404).json({ error: 'Approval request not found' });
+      return;
+    }
+    if (!canAccessProjectId(req.autcirUser!, approval.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'approval', approval.id, approval.projectId);
+      return;
+    }
+    res.json({ approval });
+  });
+
+  router.post('/approvals', requirePerm('approvals:request', 'approval'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    const title = str(req.body?.title, 200);
+    const resource = str(req.body?.resource, 240);
+    const projectId = str(req.body?.projectId, 64) || undefined;
+    const type: ApprovalType = VALID_APPROVAL_TYPES.includes(req.body?.type) ? req.body.type : 'plan';
+    const riskLevel: RiskLevel = VALID_RISKS.includes(req.body?.riskLevel) ? req.body.riskLevel : 'medium';
+
+    if (title.length < 3 || resource.length < 2) {
+      res.status(400).json({ error: 'Title and target resource are required' });
+      return;
+    }
+    if (projectId && !canAccessProjectId(user, projectId)) {
+      denyProjectAccess(user, res, 'approval', 'new', projectId);
+      return;
+    }
+
+    const ts = nowIso();
+    const approval: Approval = {
+      id: `apr-${randomUUID().slice(0, 8)}`,
+      type,
+      title,
+      requesterName: str(req.body?.requesterName, 100) || user.name,
+      requesterType: req.body?.requesterType === 'agent' ? 'agent' : 'user',
+      projectId,
+      repositoryId: str(req.body?.repositoryId, 64) || undefined,
+      runId: str(req.body?.runId, 64) || undefined,
+      taskId: str(req.body?.taskId, 64) || undefined,
+      resource,
+      riskLevel,
+      context: str(req.body?.context, 2000),
+      rationale: str(req.body?.rationale, 2000),
+      evidence: Array.isArray(req.body?.evidence)
+        ? req.body.evidence.filter((x: unknown): x is string => typeof x === 'string').slice(0, 10)
+        : [],
+      deadline: str(req.body?.deadline, 40) || undefined,
+      status: 'pending',
+      createdAt: ts,
+    };
+
+    store.getState().approvals.unshift(approval);
+    store.addNotification({
+      source: 'approval',
+      severity: riskLevel === 'critical' || riskLevel === 'high' ? 'critical' : 'warning',
+      title: `Approval requested: ${approval.title}`,
+      body: `${approval.type} on ${approval.resource} (${approval.riskLevel} risk)`,
+      projectId: approval.projectId,
+      entityType: 'approval',
+      entityId: approval.id,
+      mentionedUserIds: [],
+    });
+    store.appendAudit({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'approval:request',
+      resourceType: 'approval',
+      resourceId: approval.id,
+      outcome: 'success',
+      details: `Requested ${approval.type} approval for "${approval.resource}" (${approval.riskLevel})`,
+    });
+    res.status(201).json({ approval });
+  });
+
+  router.post('/approvals/:id/decide', requirePerm('approvals:decide', 'approval'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const approval = store.getState().approvals.find((a) => a.id === id);
+    if (!approval) {
+      res.status(404).json({ error: 'Approval request not found' });
+      return;
+    }
+    if (!canAccessProjectId(req.autcirUser!, approval.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'approval', approval.id, approval.projectId);
+      return;
+    }
+    if (approval.status !== 'pending') {
+      res.status(409).json({ error: `Approval already finalized (${approval.status})` });
+      return;
+    }
+    const decision = req.body?.decision === 'approved' ? 'approved' : req.body?.decision === 'rejected' ? 'rejected' : null;
+    if (!decision) {
+      res.status(400).json({ error: 'Decision must be "approved" or "rejected"' });
+      return;
+    }
+
+    const user = req.autcirUser!;
+    const ts = nowIso();
+    approval.status = decision;
+    approval.decidedByUserId = user.id;
+    approval.decidedByName = user.name;
+    approval.decisionNote = str(req.body?.note, 1000) || undefined;
+    approval.decidedAt = ts;
+
+    store.appendAudit({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: `approval:${decision}`,
+      resourceType: 'approval',
+      resourceId: approval.id,
+      outcome: 'success',
+      details: `${decision.toUpperCase()} "${approval.title}" (${approval.resource})${approval.decisionNote ? ` — ${approval.decisionNote}` : ''}`,
+    });
+
+    res.json({ approval });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Incidents (with Project Scope Enforcement)
+  // ---------------------------------------------------------------------------
+
+  router.get('/incidents', requirePerm('read', 'incident'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    res.json({ incidents: store.getState().incidents.filter((i) => canAccessProjectId(user, i.projectId)) });
+  });
+
+  router.get('/incidents/:id', requirePerm('read', 'incident'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const incident = store.getState().incidents.find((i) => i.id === id);
+    if (!incident) {
+      res.status(404).json({ error: 'Incident not found' });
+      return;
+    }
+    if (!canAccessProjectId(req.autcirUser!, incident.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'incident', incident.id, incident.projectId);
+      return;
+    }
+    res.json({ incident });
+  });
+
+  router.post('/incidents', requirePerm('incidents:write', 'incident'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    const title = str(req.body?.title, 200);
+    const projectId = str(req.body?.projectId, 64) || undefined;
+    if (title.length < 3) {
+      res.status(400).json({ error: 'Incident title must be at least 3 characters' });
+      return;
+    }
+    if (projectId && !canAccessProjectId(user, projectId)) {
+      denyProjectAccess(user, res, 'incident', 'new', projectId);
+      return;
+    }
+    const severity: IncidentSeverity = VALID_INCIDENT_SEV.includes(req.body?.severity) ? req.body.severity : 'sev2';
+    const ts = nowIso();
+    const incident: Incident = {
+      id: `inc-${randomUUID().slice(0, 8)}`,
+      title,
+      severity,
+      status: 'open',
+      projectId,
+      repositoryId: str(req.body?.repositoryId, 64) || undefined,
+      commanderUserId: user.id,
+      summary: str(req.body?.summary, 2000),
+      impact: str(req.body?.impact, 1000),
+      timeline: [{ id: `itl-${randomUUID().slice(0, 6)}`, timestamp: ts, actor: user.name, note: `Declared ${severity.toUpperCase()} incident` }],
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    store.getState().incidents.unshift(incident);
+    store.addNotification({
+      source: 'incident',
+      severity: severity === 'sev1' || severity === 'sev2' ? 'critical' : 'warning',
+      title: `[${severity.toUpperCase()}] ${incident.title}`,
+      body: incident.impact || incident.summary || 'Incident opened',
+      projectId: incident.projectId,
+      entityType: 'incident',
+      entityId: incident.id,
+      mentionedUserIds: [],
+    });
+    store.appendAudit({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'incident:declare',
+      resourceType: 'incident',
+      resourceId: incident.id,
+      outcome: 'success',
+      details: `Declared ${severity.toUpperCase()} incident: ${incident.title}`,
+    });
+    res.status(201).json({ incident });
+  });
+
+  router.patch('/incidents/:id', requirePerm('incidents:write', 'incident'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const incident = store.getState().incidents.find((i) => i.id === id);
+    if (!incident) {
+      res.status(404).json({ error: 'Incident not found' });
+      return;
+    }
+    if (!canAccessProjectId(req.autcirUser!, incident.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'incident', incident.id, incident.projectId);
+      return;
+    }
+    const ts = nowIso();
+    if (VALID_INCIDENT_STATUS.includes(req.body?.status) && req.body.status !== incident.status) {
+      incident.timeline.unshift({
+        id: `itl-${randomUUID().slice(0, 6)}`,
+        timestamp: ts,
+        actor: req.autcirUser!.name,
+        note: `Status changed ${incident.status} -> ${req.body.status}`,
+      });
+      incident.status = req.body.status;
+      if (incident.status === 'resolved') incident.resolvedAt = ts;
+    }
+    if (typeof req.body?.timelineNote === 'string' && req.body.timelineNote.trim()) {
+      incident.timeline.unshift({
+        id: `itl-${randomUUID().slice(0, 6)}`,
+        timestamp: ts,
+        actor: req.autcirUser!.name,
+        note: str(req.body.timelineNote, 1000),
+      });
+    }
+    incident.updatedAt = ts;
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'incident:update',
+      resourceType: 'incident',
+      resourceId: incident.id,
+      outcome: 'success',
+      details: `Updated incident ${incident.id} (status=${incident.status})`,
+    });
+    res.json({ incident });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Notifications / Team Inbox (Scoped to Accessible Projects)
+  // ---------------------------------------------------------------------------
+
+  router.get('/notifications', requirePerm('read', 'notification'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    res.json({ notifications: store.getState().notifications.filter((n) => canAccessProjectId(user, n.projectId)) });
+  });
+
+  router.patch('/notifications/:id', requirePerm('read', 'notification'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const item = store.getState().notifications.find((n) => n.id === id);
+    if (!item) {
+      res.status(404).json({ error: 'Notification not found' });
+      return;
+    }
+    if (!canAccessProjectId(req.autcirUser!, item.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'notification', item.id, item.projectId);
+      return;
+    }
+    if (typeof req.body?.read === 'boolean') item.read = req.body.read;
+    if (typeof req.body?.archived === 'boolean') item.archived = req.body.archived;
+    store.save();
+    res.json({ notification: item });
+  });
+
+  router.post('/notifications/mark-all-read', requirePerm('read', 'notification'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    for (const n of store.getState().notifications) {
+      if (canAccessProjectId(user, n.projectId)) n.read = true;
+    }
+    store.save();
+    res.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Documents & Engineering Knowledge (Markdown / ADR / Runbooks)
+  // ---------------------------------------------------------------------------
+
+  router.get('/documents', requirePerm('read', 'document'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    res.json({ documents: store.getState().documents.filter((d) => canAccessProjectId(user, d.projectId)) });
+  });
+
+  router.get('/documents/:id', requirePerm('read', 'document'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const doc = store.getState().documents.find((d) => d.id === id);
+    if (!doc) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+    if (!canAccessProjectId(req.autcirUser!, doc.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'document', doc.id, doc.projectId);
+      return;
+    }
+    res.json({ document: doc });
+  });
+
+  router.post('/documents', requirePerm('docs:write', 'document'), (req: AuthedRequest, res) => {
+    const user = req.autcirUser!;
+    const title = str(req.body?.title, 200);
+    const projectId = str(req.body?.projectId, 64) || undefined;
+    if (title.length < 2) {
+      res.status(400).json({ error: 'Document title must be at least 2 characters' });
+      return;
+    }
+    if (projectId && !canAccessProjectId(user, projectId)) {
+      denyProjectAccess(user, res, 'document', 'new', projectId);
+      return;
+    }
+    const category: DocumentCategory = VALID_DOC_CATS.includes(req.body?.category) ? req.body.category : 'adr';
+    const sourceOfTruth: DocumentSourceOfTruth = VALID_DOC_SOURCES.includes(req.body?.sourceOfTruth)
+      ? req.body.sourceOfTruth
+      : 'local';
+    const ts = nowIso();
+    const doc: KnowledgeDocument = {
+      id: `doc-${randomUUID().slice(0, 8)}`,
+      title,
+      category,
+      sourceOfTruth,
+      sourceUrl: sanitizeHttpUrl(str(req.body?.sourceUrl, 300)),
+      projectId,
+      repositoryId: str(req.body?.repositoryId, 64) || undefined,
+      linkedTaskIds: Array.isArray(req.body?.linkedTaskIds)
+        ? req.body.linkedTaskIds.filter((x: unknown): x is string => typeof x === 'string').slice(0, 20)
+        : [],
+      contentMarkdown: str(req.body?.contentMarkdown, 40_000),
+      authorName: user.name,
+      updatedByName: user.name,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    store.getState().documents.unshift(doc);
+    store.appendAudit({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'document:create',
+      resourceType: 'document',
+      resourceId: doc.id,
+      outcome: 'success',
+      details: `Created ${doc.category} document "${doc.title}" (source=${doc.sourceOfTruth})`,
+    });
+    res.status(201).json({ document: doc });
+  });
+
+  router.patch('/documents/:id', requirePerm('docs:write', 'document'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const doc = store.getState().documents.find((d) => d.id === id);
+    if (!doc) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+    if (!canAccessProjectId(req.autcirUser!, doc.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'document', doc.id, doc.projectId);
+      return;
+    }
+    if (typeof req.body?.title === 'string' && req.body.title.trim().length >= 2) doc.title = str(req.body.title, 200);
+    if (VALID_DOC_CATS.includes(req.body?.category)) doc.category = req.body.category;
+    if (VALID_DOC_SOURCES.includes(req.body?.sourceOfTruth)) doc.sourceOfTruth = req.body.sourceOfTruth;
+    if ('sourceUrl' in (req.body ?? {})) doc.sourceUrl = sanitizeHttpUrl(str(req.body.sourceUrl, 300));
+    if (typeof req.body?.contentMarkdown === 'string') doc.contentMarkdown = str(req.body.contentMarkdown, 40_000);
+    doc.updatedByName = req.autcirUser!.name;
+    doc.updatedAt = nowIso();
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'document:update',
+      resourceType: 'document',
+      resourceId: doc.id,
+      outcome: 'success',
+      details: `Updated document "${doc.title}"`,
+    });
+    res.json({ document: doc });
+  });
+
+  router.delete('/documents/:id', requirePerm('docs:write', 'document'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const state = store.getState();
+    const idx = state.documents.findIndex((d) => d.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+    const doc = state.documents[idx];
+    if (!canAccessProjectId(req.autcirUser!, doc.projectId)) {
+      denyProjectAccess(req.autcirUser!, res, 'document', doc.id, doc.projectId);
+      return;
+    }
+    state.documents.splice(idx, 1);
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'document:delete',
+      resourceType: 'document',
+      resourceId: doc.id,
+      outcome: 'success',
+      details: `Deleted document "${doc.title}"`,
+    });
+    res.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Integrations (Encrypted Vault + Live Health Checks + Disconnect)
+  // ---------------------------------------------------------------------------
+
+  router.get('/integrations', requirePerm('read', 'integration'), (_req, res) => {
+    res.json({ integrations: store.getPublicIntegrations() });
+  });
+
+  router.put('/integrations/:id', requirePerm('integrations:write', 'integration'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id) as IntegrationId;
+    const integration = store.getState().integrations.find((i) => i.id === id);
+    if (!integration) {
+      res.status(404).json({ error: 'Integration not found' });
+      return;
+    }
+    if (integration.status === 'not_implemented') {
+      res.status(501).json({ error: `${integration.name} is NOT IMPLEMENTED yet.` });
+      return;
+    }
+
+    if (typeof req.body?.endpointUrl === 'string') {
+      const endpoint = req.body.endpointUrl.trim();
+      if (endpoint) {
+        const checked = validateExternalUrl(endpoint);
+        if (!checked.ok) {
+          res.status(400).json({ error: checked.error });
+          return;
+        }
+        integration.endpointUrl = checked.url.toString().replace(/\/+$/, '');
+      } else if (id !== 'github') {
+        integration.endpointUrl = undefined;
+      }
+    }
+
+    if (typeof req.body?.secret === 'string' && req.body.secret.trim()) {
+      store.setIntegrationSecret(id, req.body.secret.trim());
+    }
+
+    integration.status =
+      id === 'github'
+        ? 'connected'
+        : integration.endpointUrl || store.getIntegrationSecret(id)
+          ? 'connected'
+          : 'unconfigured';
+    integration.lastError = undefined;
+    store.save();
+
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'integration:configure',
+      resourceType: 'integration',
+      resourceId: id,
+      outcome: 'success',
+      details: `Updated configuration for ${integration.name} (endpoint=${integration.endpointUrl ?? 'default'}, secretUpdated=${Boolean(req.body?.secret)})`,
+    });
+
+    res.json({ integration: store.toPublicIntegration(integration) });
+  });
+
+  router.post('/integrations/:id/test', requirePerm('integrations:write', 'integration'), async (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id) as IntegrationId;
+    const integration = store.getState().integrations.find((i) => i.id === id);
+    if (!integration) {
+      res.status(404).json({ error: 'Integration not found' });
+      return;
+    }
+    if (integration.status === 'not_implemented') {
+      res.status(501).json({ error: `${integration.name} is NOT IMPLEMENTED yet.` });
+      return;
+    }
+
+    const secret = store.getIntegrationSecret(id);
+    const ts = nowIso();
+    let ok = false;
+    let latencyMs = 0;
+    let error: string | undefined;
+
+    if (id === 'github') {
+      const r = await checkGitHubHealth(secret);
+      ok = r.ok;
+      latencyMs = r.latencyMs;
+      error = r.error;
+      integration.rateLimitRemaining = r.rateLimitRemaining;
+    } else if (id === 'eros') {
+      const r = await checkErosHealth(integration.endpointUrl, secret);
+      ok = r.ok;
+      latencyMs = r.latencyMs;
+      error = r.error;
+    } else if (id === 'openhands') {
+      const r = await checkOpenHandsHealth(integration.endpointUrl, secret);
+      ok = r.ok;
+      latencyMs = r.latencyMs;
+      error = r.error;
+    } else if (id === 'mcp') {
+      const r = await probeMcpServer(integration.endpointUrl, secret);
+      ok = r.ok;
+      latencyMs = r.latencyMs;
+      error = r.error;
+      if (r.tools) integration.discoveredTools = r.tools;
+    } else if (id === 'slack') {
+      ok = Boolean(integration.endpointUrl || secret);
+      error = ok ? undefined : 'Configure Slack Webhook URL or Bot Token first';
+    }
+
+    const safeError = error ? redactSecrets(error) : undefined;
+    integration.lastCheckedAt = ts;
+    integration.lastLatencyMs = latencyMs;
+    integration.lastError = ok ? undefined : safeError;
+    integration.status = ok ? 'connected' : integration.endpointUrl || secret || id === 'github' ? 'error' : 'unconfigured';
+    store.save();
+
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'integration:healthcheck',
+      resourceType: 'integration',
+      resourceId: id,
+      outcome: ok ? 'success' : 'error',
+      details: ok ? `${integration.name} healthy (${latencyMs}ms)` : `${integration.name} check failed: ${safeError}`,
+    });
+
+    res.json({ ok, integration: store.toPublicIntegration(integration) });
+  });
+
+  router.post('/integrations/:id/disconnect', requirePerm('integrations:write', 'integration'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id) as IntegrationId;
+    const integration = store.getState().integrations.find((i) => i.id === id);
+    if (!integration) {
+      res.status(404).json({ error: 'Integration not found' });
+      return;
+    }
+    store.setIntegrationSecret(id, null);
+    if (id !== 'github') integration.endpointUrl = undefined;
+    integration.discoveredTools = undefined;
+    integration.lastError = undefined;
+    integration.status = integration.status === 'not_implemented' ? 'not_implemented' : id === 'github' ? 'connected' : 'unconfigured';
+    store.save();
+
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'integration:disconnect',
+      resourceType: 'integration',
+      resourceId: id,
+      outcome: 'success',
+      details: `Disconnected ${integration.name} and purged vault secret`,
+    });
+
+    res.json({ integration: store.toPublicIntegration(integration) });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Team, RBAC Governance, Policies, Budgets & Tamper-Evident Audit Log
+  // ---------------------------------------------------------------------------
+
+  router.get('/team/members', requirePerm('read', 'team'), (_req, res) => {
+    res.json({
+      organization: store.getState().organization,
+      teams: store.getState().teams,
+      members: store.getState().users.map((u) => store.toPublicUser(u)),
+    });
+  });
+
+  router.post('/team/members', requirePerm('governance:write', 'team'), (req: AuthedRequest, res) => {
+    const email = str(req.body?.email, 160).toLowerCase();
+    const name = str(req.body?.name, 120);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const role = req.body?.role;
+
+    if (!email || !email.includes('@')) {
+      res.status(400).json({ error: 'Valid email is required' });
+      return;
+    }
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Member name must be at least 2 characters' });
+      return;
+    }
+    if (password.length < 10) {
+      res.status(400).json({ error: 'Initial password must be at least 10 characters' });
+      return;
+    }
+    if (!isValidRole(role)) {
+      res.status(400).json({ error: 'Invalid RBAC role' });
+      return;
+    }
+    if (store.getState().users.some((u) => u.email === email)) {
+      res.status(409).json({ error: 'A member with this email already exists' });
+      return;
+    }
+
+    const member = store.createUser({ email, name, password, role });
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'team:member_add',
+      resourceType: 'user',
+      resourceId: member.id,
+      outcome: 'success',
+      details: `Added ${member.email} with role "${member.role}"`,
+    });
+    res.status(201).json({ member: store.toPublicUser(member) });
+  });
+
+  router.patch('/team/members/:id', requirePerm('governance:write', 'team'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const member = store.getState().users.find((u) => u.id === id);
+    if (!member) {
+      res.status(404).json({ error: 'Member not found' });
+      return;
+    }
+    if (isValidRole(req.body?.role)) member.role = req.body.role;
+    if (req.body?.status === 'active' || req.body?.status === 'suspended') {
+      member.status = req.body.status;
+      if (member.status === 'suspended') sessions.revokeAllForUser(member.id);
+    }
+    store.save();
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'team:member_update',
+      resourceType: 'user',
+      resourceId: member.id,
+      outcome: 'success',
+      details: `Updated ${member.email} (role=${member.role}, status=${member.status})`,
+    });
+    res.json({ member: store.toPublicUser(member) });
+  });
+
+  router.get('/policies', requirePerm('read', 'policy'), (_req, res) => {
+    res.json({ policies: store.getState().policies });
+  });
+
+  router.post('/policies', requirePerm('governance:write', 'policy'), (req: AuthedRequest, res) => {
+    const name = str(req.body?.name, 140);
+    if (name.length < 3) {
+      res.status(400).json({ error: 'Policy name is required' });
+      return;
+    }
+    const policy: GovernancePolicy = {
+      id: `pol-${randomUUID().slice(0, 8)}`,
+      name,
+      category: str(req.body?.category, 60) || 'operations',
+      enforcement:
+        req.body?.enforcement === 'enforce' || req.body?.enforcement === 'audit' || req.body?.enforcement === 'disabled'
+          ? req.body.enforcement
+          : 'enforce',
+      description: str(req.body?.description, 1000),
+      requireApprovalFor: Array.isArray(req.body?.requireApprovalFor)
+        ? req.body.requireApprovalFor.filter((x: unknown): x is ApprovalType => VALID_APPROVAL_TYPES.includes(x as ApprovalType))
+        : [],
+      updatedBy: req.autcirUser!.email,
+      updatedAt: nowIso(),
+    };
+    store.getState().policies.unshift(policy);
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'policy:create',
+      resourceType: 'policy',
+      resourceId: policy.id,
+      outcome: 'success',
+      details: `Created policy "${policy.name}" (${policy.enforcement})`,
+    });
+    res.status(201).json({ policy });
+  });
+
+  router.delete('/policies/:id', requirePerm('governance:write', 'policy'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const state = store.getState();
+    const idx = state.policies.findIndex((p) => p.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Policy not found' });
+      return;
+    }
+    const [removed] = state.policies.splice(idx, 1);
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'policy:delete',
+      resourceType: 'policy',
+      resourceId: removed.id,
+      outcome: 'success',
+      details: `Deleted policy "${removed.name}"`,
+    });
+    res.json({ ok: true });
+  });
+
+  router.get('/budgets', requirePerm('read', 'budget'), (_req, res) => {
+    res.json({ budgets: store.getState().budgets });
+  });
+
+  router.post('/budgets', requirePerm('governance:write', 'budget'), (req: AuthedRequest, res) => {
+    const scopeName = str(req.body?.scopeName, 120);
+    const monthlyLimitUsd = Number(req.body?.monthlyLimitUsd);
+    const spentUsd = Math.max(0, Number(req.body?.spentUsd ?? 0));
+    const alertThresholdPct = Math.min(100, Math.max(10, Number(req.body?.alertThresholdPct ?? 80)));
+
+    if (scopeName.length < 2 || !Number.isFinite(monthlyLimitUsd) || monthlyLimitUsd <= 0) {
+      res.status(400).json({ error: 'Valid budget scope name and positive monthly USD limit are required' });
+      return;
+    }
+    const ratio = (spentUsd / monthlyLimitUsd) * 100;
+    const budget: BudgetLimit = {
+      id: `bdg-${randomUUID().slice(0, 8)}`,
+      scope: req.body?.scope === 'project' || req.body?.scope === 'agent' ? req.body.scope : 'organization',
+      scopeId: str(req.body?.scopeId, 64) || undefined,
+      scopeName,
+      monthlyLimitUsd,
+      spentUsd,
+      alertThresholdPct,
+      status: ratio >= 100 ? 'exceeded' : ratio >= alertThresholdPct ? 'warning' : 'healthy',
+      updatedAt: nowIso(),
+    };
+    store.getState().budgets.unshift(budget);
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'budget:create',
+      resourceType: 'budget',
+      resourceId: budget.id,
+      outcome: 'success',
+      details: `Set ${budget.scope} budget "${budget.scopeName}" limit=$${budget.monthlyLimitUsd}/mo`,
+    });
+    res.status(201).json({ budget });
+  });
+
+  router.delete('/budgets/:id', requirePerm('governance:write', 'budget'), (req: AuthedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const state = store.getState();
+    const idx = state.budgets.findIndex((b) => b.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Budget limit not found' });
+      return;
+    }
+    const [removed] = state.budgets.splice(idx, 1);
+    store.appendAudit({
+      actorUserId: req.autcirUser!.id,
+      actorEmail: req.autcirUser!.email,
+      actorRole: req.autcirUser!.role,
+      action: 'budget:delete',
+      resourceType: 'budget',
+      resourceId: removed.id,
+      outcome: 'success',
+      details: `Deleted budget limit "${removed.scopeName}"`,
+    });
+    res.json({ ok: true });
+  });
+
+  router.get('/audit-logs', requirePerm('audit:read', 'audit'), (_req, res) => {
+    res.json({ auditLogs: store.getState().auditLogs });
+  });
+
+  router.get('/audit-logs/verify', requirePerm('audit:read', 'audit'), (_req, res) => {
+    res.json(store.verifyAuditChain());
+  });
+
+  // Phase 8 — Central Brain, 12 Engineering Verticals, Structured Memory & Model Router
+  const brainHelpers = {
+    requirePerm,
+    canAccessProject,
+    canAccessProjectId,
+    denyProjectAccess,
+  };
+  router.use(createBrainRouter(store, brainHelpers));
+
+  // Phase 9 — Project Intelligence, Incremental Indexing, Multi-Agent Parallel DAG, Workspaces & Review
+  router.use(createPhase9Router(store, brainHelpers));
+
+  return router;
+}

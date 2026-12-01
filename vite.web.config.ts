@@ -9,5 +9,9 @@ export default defineConfig({
   root: resolve(__dirname, 'src/renderer'),
   envDir: resolve(__dirname),
   plugins: [privateOverlay(__dirname), rendererCspPlugin(), react()],
-  server: { port: 5174, strictPort: true },
+  build: {
+    outDir: resolve(__dirname, 'out/web'),
+    emptyOutDir: true,
+  },
+  server: { port: 3000, host: '0.0.0.0', hmr: false },
 });

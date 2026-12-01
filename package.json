@@ -12,20 +12,23 @@
   },
   "desktopName": "yoji.desktop",
   "main": "./out/main/index.js",
-  "packageManager": "pnpm@11.15.1+sha512.81350b07e53c9538a02f1f2303b4290fa2d7be04e56e2a970c4cc4b417dc761de196edabd49d55c7dc9580db81007c44143e4e3d7e462b3000d23c255122d065",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
     "postinstall": "node scripts/electronBinary.mjs",
-    "dev": "node scripts/electronBinary.mjs && electron-vite dev",
+    "dev": "tsx server.ts",
+    "dev:electron": "node scripts/electronBinary.mjs && electron-vite dev",
     "dev:web": "vite --config vite.web.config.ts",
+    "start": "tsx server.ts",
     "convex": "convex dev",
     "seed": "node scripts/seed.mjs",
-    "build": "electron-vite build && node scripts/backendKit.mjs",
-    "build:mac": "pnpm build && bash scripts/release-mac.sh --build",
-    "build:win": "pnpm build && electron-builder --win --x64",
-    "build:linux": "pnpm build && electron-builder --linux --x64",
+    "build": "vite build --config vite.web.config.ts",
+    "build:electron": "electron-vite build && node scripts/backendKit.mjs",
+    "build:mac": "pnpm build:electron && bash scripts/release-mac.sh --build",
+    "build:win": "pnpm build:electron && electron-builder --win --x64",
+    "build:linux": "pnpm build:electron && electron-builder --linux --x64",
+    "lint": "npm run typecheck",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p convex",
     "post": "vite --config vite.post.config.ts",
     "post:build": "vite build --config vite.post.config.ts",
@@ -78,10 +81,13 @@
     "@tiptap/react": "^3.32.0",
     "@tiptap/starter-kit": "^3.32.0",
     "@tiptap/suggestion": "^3.32.0",
+    "@types/express": "^5.0.6",
     "electron-updater": "^6.8.11",
+    "express": "^5.3.0",
     "heic-to": "1.6.7",
     "lucide-react": "^1.73.0",
     "marked": "^16.4.2",
-    "pdfjs-dist": "6.5.438"
+    "pdfjs-dist": "6.5.438",
+    "tsx": "^4.23.15"
   }
 }

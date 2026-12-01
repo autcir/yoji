@@ -29,11 +29,13 @@ async function boot() {
   // Windows draws its caption buttons into yoji's chrome row, Linux keeps its own title bar (styles.css, windows.ts).
   if (bridge.os === 'windows' || bridge.os === 'linux') document.documentElement.classList.add(`os-${bridge.os}`);
   document.documentElement.classList.add(`view-${view}`);
-  if (cfg.convexUrl) connect(cfg.convexUrl, !!cfg.account);
+  if (view !== 'main' && cfg.convexUrl) connect(cfg.convexUrl, !!cfg.account);
   bridge.onConfig((c) => {
     const prev = getConfig();
     setConfig(c);
-    if (c.convexUrl && (c.convexUrl !== prev?.convexUrl || c.account !== prev?.account)) connect(c.convexUrl, !!c.account);
+    if (view !== 'main' && c.convexUrl && (c.convexUrl !== prev?.convexUrl || c.account !== prev?.account)) {
+      connect(c.convexUrl, !!c.account);
+    }
   });
   createRoot(document.getElementById('root')!).render(
     <StrictMode>{view === 'tray' ? <TrayApp /> : view === 'quick' ? <QuickWindow /> : <App />}</StrictMode>,

@@ -25,12 +25,14 @@
     }
   },
   "include": [
+    "server.ts",
     "electron.vite.config.ts",
     "vite.web.config.ts",
     "vitest.config.ts",
     "scripts/privateOverlay.ts",
     "scripts/rendererCsp.ts",
     "scripts/testTimeout.ts",
+    "src/server/**/*",
     "src/main/**/*",
     "src/preload/**/*",
     "src/shared/**/*",
