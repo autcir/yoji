@@ -1,0 +1,147 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildPlanArtifactSections,
+  computeInboxSummary,
+  detectComposerTrigger,
+  filterMentions,
+  filterSlashWorkflows,
+  formatRelativeTime,
+  groupMissionsByWorkspace,
+  groupPlanStepsByLane,
+  starterPromptsForVertical,
+  toneForStatus,
+} from './agentManagerHelpers';
+import type {
+  Approval,
+  ClosedLoopWorkflow,
+  EngineeringVertical,
+  HerdrCliProfile,
+  OrchestrationPlan,
+  OrchestrationStep,
+  PortfolioSignal,
+  Repository,
+} from '../../../shared/commandCenter';
+
+test('toneForStatus maps healthy, warning, and failure states accurately', () => {
+  assert.equal(toneForStatus('connected'), 'ok');
+  assert.equal(toneForStatus('ready'), 'ok');
+  assert.equal(toneForStatus('awaiting_authorization'), 'warn');
+  assert.equal(toneForStatus('not_installed'), 'danger');
+  assert.equal(toneForStatus('planning'), 'info');
+});
+
+test('formatRelativeTime formats seconds, minutes, hours, and days cleanly', () => {
+  const now = Date.parse('2026-12-02T12:00:00.000Z');
+  assert.equal(formatRelativeTime('2026-12-02T11:59:30.000Z', now), 'now');
+  assert.equal(formatRelativeTime('2026-12-02T11:45:00.000Z', now), '15m ago');
+  assert.equal(formatRelativeTime('2026-12-02T09:00:00.000Z', now), '3h ago');
+  assert.equal(formatRelativeTime('2026-11-30T12:00:00.000Z', now), '2d ago');
+});
+
+test('detectComposerTrigger detects / slash workflows and @ mentions accurately', () => {
+  assert.deepEqual(detectComposerTrigger('/sec'), { kind: '/', query: 'sec', startIndex: 0 });
+  assert.equal(detectComposerTrigger('/sec with space'), null);
+  assert.deepEqual(detectComposerTrigger('Route to @claud'), { kind: '@', query: 'claud', startIndex: 9 });
+  assert.deepEqual(detectComposerTrigger('@v04'), { kind: '@', query: 'v04', startIndex: 0 });
+  assert.equal(detectComposerTrigger('normal text without triggers'), null);
+});
+
+test('filterSlashWorkflows and filterMentions narrow matches cleanly', () => {
+  const slashMatches = filterSlashWorkflows('security-audit');
+  assert.equal(slashMatches.length, 1);
+  assert.equal(slashMatches[0].command, '/security-audit');
+
+  const broadSecMatches = filterSlashWorkflows('security');
+  assert.ok(broadSecMatches.some((w) => w.command === '/security-audit'));
+
+  const verticals = [{ id: 'v04-security', code: 'V04', name: 'Security Engineering' }] as EngineeringVertical[];
+  const clis = [{ id: 'claude-code', name: 'Claude Code', supportsSessionResume: true }] as HerdrCliProfile[];
+  const repos = [{ id: 'r1', fullName: 'autcir/core', provider: 'github' }] as Repository[];
+
+  const claudeMatches = filterMentions('claude', verticals, clis, repos);
+  assert.equal(claudeMatches.length, 1);
+  assert.equal(claudeMatches[0].kind, 'cli');
+  assert.equal(claudeMatches[0].id, 'claude-code');
+});
+
+test('groupPlanStepsByLane and buildPlanArtifactSections organize DAG lanes and CLI routing', () => {
+  const steps = [
+    { id: 's1', order: 1, lane: 0, verticalId: 'v04-security', title: 'Audit RBAC', status: 'ready', dependsOnStepIds: [], riskLevel: 'medium' },
+    { id: 's2', order: 2, lane: 1, verticalId: 'v02-backend', title: 'API rotation', status: 'pending', dependsOnStepIds: ['s1'], riskLevel: 'medium' },
+    { id: 's3', order: 3, lane: 1, verticalId: 'v03-frontend', title: 'Session guard', status: 'pending', dependsOnStepIds: ['s1'], riskLevel: 'low' },
+  ] as unknown as OrchestrationStep[];
+
+  const lanes = groupPlanStepsByLane(steps);
+  assert.equal(lanes.length, 2);
+  assert.equal(lanes[0].lane, 0);
+  assert.equal(lanes[1].steps.length, 2);
+
+  const plan = { id: 'pln-1', objective: 'JWT Rotation', stage: 'planning', steps } as OrchestrationPlan;
+  const cliMap = new Map<string, HerdrCliProfile>([
+    ['opencode', { id: 'opencode', name: 'OpenCode' } as HerdrCliProfile],
+    ['claude-code', { id: 'claude-code', name: 'Claude Code' } as HerdrCliProfile],
+  ]);
+  const sections = buildPlanArtifactSections(plan, null, { 'v04-security': 'opencode' }, cliMap);
+  assert.equal(sections.length, 3);
+  assert.match(sections[1].lines[0], /OpenCode/);
+});
+
+test('starterPromptsForVertical returns security-specific prompts for V04 Security', () => {
+  const secVertical = {
+    id: 'v04-security',
+    code: 'V04',
+    name: 'Security',
+  } as EngineeringVertical;
+  const prompts = starterPromptsForVertical(secVertical);
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[0].label, /Security/i);
+});
+
+test('computeInboxSummary aggregates awaiting workflows and pending approvals', () => {
+  const workflows = [
+    { id: 'wf-1', currentStage: 'awaiting_authorization' },
+    { id: 'wf-2', currentStage: 'completed' },
+  ] as ClosedLoopWorkflow[];
+  const approvals = [
+    { id: 'apr-1', status: 'pending' },
+    { id: 'apr-2', status: 'approved' },
+  ] as Approval[];
+  const signals = [{ id: 'sig-1' }] as PortfolioSignal[];
+
+  const summary = computeInboxSummary(workflows, approvals, signals);
+  assert.equal(summary.attentionCount, 2);
+});
+
+test('groupMissionsByWorkspace assigns workflows and plans into matching repositories and fallback workspace', () => {
+  const repos = [
+    { id: 'repo-1', projectId: 'prj-1', fullName: 'autcir/platform', provider: 'github' },
+  ] as Repository[];
+  const workflows = [
+    {
+      id: 'wf-1',
+      title: 'Fix auth middleware',
+      repositoryId: 'repo-1',
+      repositoryFullName: 'autcir/platform',
+      currentStage: 'awaiting_authorization',
+      stageHistory: [{ stage: 'signal_detected' }],
+      createdAt: '2026-12-02T10:00:00.000Z',
+      updatedAt: '2026-12-02T10:05:00.000Z',
+    },
+  ] as ClosedLoopWorkflow[];
+  const plans = [
+    {
+      id: 'pln-1',
+      objective: 'Add OTLP metrics',
+      stage: 'planning',
+      steps: [{ id: 's1' }, { id: 's2' }],
+      createdAt: '2026-12-02T11:00:00.000Z',
+      updatedAt: '2026-12-02T11:00:00.000Z',
+    },
+  ] as OrchestrationPlan[];
+
+  const groups = groupMissionsByWorkspace(repos, workflows, plans);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].name, 'autcir/platform');
+  assert.equal(groups[1].name, 'AutCir Workspace');
+});

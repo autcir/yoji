@@ -21,6 +21,7 @@
     "dev:electron": "node scripts/electronBinary.mjs && electron-vite dev",
     "dev:web": "vite --config vite.web.config.ts",
     "start": "tsx server.ts",
+    "daemon": "tsx daemon.ts",
     "convex": "convex dev",
     "seed": "node scripts/seed.mjs",
     "build": "vite build --config vite.web.config.ts",

@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import express from 'express';
 import { createServer as createViteServer, type ViteDevServer } from 'vite';
 import { createApiRouter } from './src/server/api';
+import { AutonomousGovernorDaemon } from './src/server/autonomous/daemon';
 import { CommandCenterStore } from './src/server/store';
 
 function resolveServerArgs(): { port: number; host: string } {
@@ -47,7 +48,7 @@ function isAllowedOrigin(origin: string, reqHost: string | undefined): boolean {
 async function startServer(): Promise<void> {
   const { port, host } = resolveServerArgs();
   const app = express();
-  const store = new CommandCenterStore();
+  const store = new CommandCenterStore(process.env.AUTCIR_STATE_FILE || undefined);
 
   app.disable('x-powered-by');
   app.use((_req, res, next) => {
@@ -83,7 +84,10 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  app.use('/api/v1', createApiRouter(store));
+  const daemon = new AutonomousGovernorDaemon(store, 'embedded_bff');
+  daemon.start();
+
+  app.use('/api/v1', createApiRouter(store, undefined, daemon));
 
   const isProd = process.env.NODE_ENV === 'production';
   const webDist = resolve(process.cwd(), 'out', 'web');
@@ -116,6 +120,7 @@ async function startServer(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[AutCir DevOps Command Center] Received ${signal}, shutting down cleanly...`);
+    daemon.stop();
     httpServer.close(async () => {
       try {
         if (vite) await vite.close();

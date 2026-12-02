@@ -1,43 +1,69 @@
 import type {
   Agent,
   AgentRun,
+  AgentSkill,
   Approval,
   AuditEvent,
   AuditVerifyResult,
   AuthStatus,
+  AutonomousMandate,
+  BrainResponsibility,
   BrainSession,
   BudgetLimit,
+  CapabilityActivationSnapshot,
+  CapabilityRegistryEntry,
+  ClosedLoopWorkflow,
   CollaborationArtifact,
   CollaborationArtifactKind,
+  ContinuousEngineeringReport,
+  DaemonRuntimeState,
+  DecisionChallenge,
   DetectedTechnology,
   EngineeringVertical,
   EvidenceKind,
   EvidenceReference,
   ExecutionWorkspace,
+  GovernanceDecision,
   GovernancePolicy,
+  HerdrCliProfile,
+  HerdrRoutingRecommendation,
+  HerdrRuntimeStatus,
+  HerdrSession,
+  HerdrStructuredEvidence,
   Incident,
   IndexStatus,
   IntegrationId,
   IntegrationPublic,
   IntelligenceQueryResult,
   KnowledgeDocument,
+  MandateAutonomyMode,
+  MandateCheckScope,
   MemoryEntry,
+  ModelBenchmarkRun,
+  ModelComparisonReport,
+  ModelRole,
   ModelRoute,
   ModelRouteResolution,
   OrchestrationMode,
   OrchestrationPlan,
   Organization,
   OverviewSummary,
+  PolicyEvaluationResult,
+  PortfolioReadinessReport,
+  PortfolioSignal,
   Project,
   ProjectContextBundle,
   ProjectIntelligenceIndex,
   Repository,
   ReviewReport,
+  RiskLevel,
   Role,
   SchedulerConfig,
   Task,
+  TaskPriority,
   Team,
   TeamNotification,
+  TelemetrySpan,
   UserPublic,
 } from '../../../shared/commandCenter';
 
@@ -430,4 +456,288 @@ export const api = {
       `/brain/plans/${encodeURIComponent(planId)}/deliver`,
       { method: 'POST', body: JSON.stringify(body ?? {}) },
     ),
+
+  // Phase 10 — Engineering Governor, Policy Authority, Agent Skills, Capability Registry, SBOM & Benchmark
+  getGovernorSummary: () =>
+    request<{
+      decisions: GovernanceDecision[];
+      skills: AgentSkill[];
+      capabilities: CapabilityRegistryEntry[];
+      modelRoutes: ModelRoute[];
+      continuousReports: ContinuousEngineeringReport[];
+      benchmarkRuns: ModelBenchmarkRun[];
+      telemetrySpans: TelemetrySpan[];
+      metrics: {
+        totalDecisions: number;
+        awaitingApproval: number;
+        challengedDecisions: number;
+        approvedSkills: number;
+        quarantinedSkills: number;
+        connectedCapabilities: number;
+        totalCapabilities: number;
+        totalTraces: number;
+      };
+    }>('/governor/summary'),
+  evaluatePolicyProposal: (body: {
+    actorType: 'human' | 'brain' | 'model' | 'agent' | 'continuous_engineering';
+    responsibility: BrainResponsibility;
+    riskLevel: RiskLevel;
+    actionType: string;
+    destructive: boolean;
+    budgetLimitUsd: number;
+    requestedTools: string[];
+    requestedSkillSlugs?: string[];
+    projectId?: string;
+  }) =>
+    request<{ evaluation: PolicyEvaluationResult }>('/governor/policy/evaluate', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  createGovernorDecision: (body: {
+    title: string;
+    objective: string;
+    responsibility: BrainResponsibility;
+    priority: TaskPriority;
+    scope?: string;
+    projectId?: string;
+    budgetLimitUsd: number;
+    riskLevel: RiskLevel;
+    destructive: boolean;
+    requestedTools: string[];
+    requestedSkillSlugs?: string[];
+    proposedBy?: 'human' | 'brain' | 'model' | 'continuous_engineering';
+    proposedByModelId?: string;
+  }) =>
+    request<{ decision: GovernanceDecision }>('/governor/decisions', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  authorizeGovernorDecision: (decisionId: string, body: { decision: 'approve' | 'reject'; note?: string }) =>
+    request<{ decision: GovernanceDecision }>(`/governor/decisions/${encodeURIComponent(decisionId)}/authorize`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  challengeGovernorDecision: (
+    decisionId: string,
+    body: { verticalId: string; category: DecisionChallenge['category']; severity: DecisionChallenge['severity']; objection: string; requiredAction: string },
+  ) =>
+    request<{ decision: GovernanceDecision; challenge: DecisionChallenge }>(
+      `/governor/decisions/${encodeURIComponent(decisionId)}/challenge`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  resolveDecisionChallenge: (decisionId: string, challengeId: string, resolutionNote: string) =>
+    request<{ decision: GovernanceDecision; challenge: DecisionChallenge }>(
+      `/governor/decisions/${encodeURIComponent(decisionId)}/challenges/${encodeURIComponent(challengeId)}/resolve`,
+      { method: 'POST', body: JSON.stringify({ resolutionNote }) },
+    ),
+  ingestAgentSkill: (body: {
+    slug: string;
+    name: string;
+    description?: string;
+    version?: string;
+    category?: string;
+    sourceType?: 'local_skill_md' | 'remote_mcp_extension';
+    sourceUrl?: string;
+    markdownBody: string;
+  }) =>
+    request<{ skill: AgentSkill }>('/governor/skills/ingest', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  reviewAgentSkill: (skillId: string, decision: 'approve' | 'quarantine' | 'deprecate') =>
+    request<{ skill: AgentSkill }>(`/governor/skills/${encodeURIComponent(skillId)}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
+    }),
+  proposeSkillUpdate: (skillId: string, body: { proposedVersion: string; rationale: string; markdownDelta: string }) =>
+    request<{ skill: AgentSkill }>(`/governor/skills/${encodeURIComponent(skillId)}/propose-update`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  decideSkillUpdate: (skillId: string, decision: 'approve' | 'reject') =>
+    request<{ skill: AgentSkill }>(`/governor/skills/${encodeURIComponent(skillId)}/decide-update`, {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
+    }),
+  updateCapabilityToolPolicy: (capId: string, toolName: string, body: { allowedByPolicy?: boolean; requiresApproval?: boolean }) =>
+    request<{ capability: CapabilityRegistryEntry }>(
+      `/governor/capabilities/${encodeURIComponent(capId)}/tools/${encodeURIComponent(toolName)}`,
+      { method: 'PATCH', body: JSON.stringify(body) },
+    ),
+  runContinuousEngineeringScan: (body?: { projectId?: string; createDecisions?: boolean }) =>
+    request<{ report: ContinuousEngineeringReport; createdDecisions: GovernanceDecision[] }>('/governor/continuous/scan', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  updateModelRoleRoute: (
+    routeId: string,
+    body: { endpointUrl?: string; modelId?: string; toolCallParser?: string; enabled?: boolean; maxReasoningLoops?: number },
+  ) =>
+    request<{ route: ModelRoute }>(`/governor/model-roles/${encodeURIComponent(routeId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  runAutCirBenchmark: (routeId?: string) =>
+    request<{ benchmarkRun: ModelBenchmarkRun }>('/governor/benchmarks/run', {
+      method: 'POST',
+      body: JSON.stringify({ routeId }),
+    }),
+
+  // Phase 11 — Live Autonomous Engineering (Capabilities, Model Comparison, Mandates, Closed-Loop, Daemon)
+  getAutonomousOverview: () =>
+    request<{
+      latestCapabilities: CapabilityActivationSnapshot | null;
+      capabilityHistoryCount: number;
+      otlpConfig: { endpointUrl: string; credentialSource: 'vault' | 'env' | 'none' };
+      modelRoutes: Array<ModelRoute & { hasSecret?: boolean; secretSource?: 'vault' | 'env' | 'none' }>;
+      modelComparisons: ModelComparisonReport[];
+      mandates: AutonomousMandate[];
+      signals: PortfolioSignal[];
+      workflows: ClosedLoopWorkflow[];
+      daemonState: DaemonRuntimeState & { processedIdempotencyKeysCount: number };
+      readiness: PortfolioReadinessReport;
+      defaultMandatePrompt: string;
+    }>('/autonomous/overview'),
+  probeLiveCapabilities: () =>
+    request<{ snapshot: CapabilityActivationSnapshot }>('/autonomous/capabilities/probe', { method: 'POST' }),
+  updateCapabilityCredentials: (body: {
+    targetType: 'model_route' | 'otlp';
+    routeId?: string;
+    endpointUrl?: string;
+    modelId?: string;
+    apiKey?: string;
+    otlpEndpoint?: string;
+    otlpAuthHeader?: string;
+  }) =>
+    request<{ route?: ModelRoute; otlpConfig?: { endpointUrl: string; credentialSource: string } }>(
+      '/autonomous/capabilities/credentials',
+      { method: 'PATCH', body: JSON.stringify(body) },
+    ),
+  addModelCandidate: (body: {
+    name: string;
+    modelId: string;
+    role: ModelRole;
+    endpointUrl?: string;
+    apiKey?: string;
+    toolCallParser?: string;
+  }) =>
+    request<{ route: ModelRoute }>('/autonomous/models/candidates', { method: 'POST', body: JSON.stringify(body) }),
+  compareModelsForRole: (body: { targetRole: ModelRole; routeIds?: string[]; autoSelect?: boolean }) =>
+    request<{ report: ModelComparisonReport; benchmarkRuns: ModelBenchmarkRun[] }>('/autonomous/models/compare', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  createAutonomousMandate: (body: {
+    repositoryId: string;
+    title?: string;
+    mandatePrompt?: string;
+    autonomyMode?: MandateAutonomyMode;
+    intervalSeconds?: number;
+    maxCycleBudgetUsd?: number;
+    checks?: MandateCheckScope[];
+  }) =>
+    request<{ mandate: AutonomousMandate }>('/autonomous/mandates', { method: 'POST', body: JSON.stringify(body) }),
+  updateAutonomousMandate: (
+    id: string,
+    body: { status?: 'active' | 'paused'; autonomyMode?: MandateAutonomyMode; intervalSeconds?: number; maxCycleBudgetUsd?: number; resetBudget?: boolean },
+  ) =>
+    request<{ mandate: AutonomousMandate }>(`/autonomous/mandates/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteAutonomousMandate: (id: string) =>
+    request<{ ok: boolean }>(`/autonomous/mandates/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  runMandateCycleNow: (id: string) =>
+    request<{ mandate: AutonomousMandate; newSignals: PortfolioSignal[]; workflows: ClosedLoopWorkflow[]; resumedCount: number; summary: string }>(
+      `/autonomous/mandates/${encodeURIComponent(id)}/run`,
+      { method: 'POST' },
+    ),
+  authorizeClosedLoopWorkflow: (id: string, body: { decision: 'approve' | 'reject'; note?: string }) =>
+    request<{ workflow: ClosedLoopWorkflow }>(`/autonomous/workflows/${encodeURIComponent(id)}/authorize`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  retryClosedLoopWorkflow: (id: string) =>
+    request<{ workflow: ClosedLoopWorkflow }>(`/autonomous/workflows/${encodeURIComponent(id)}/retry`, {
+      method: 'POST',
+    }),
+  controlAutonomousDaemon: (body: { enabled?: boolean; tickIntervalSeconds?: number; action?: 'tick'; forceDue?: boolean }) =>
+    request<{
+      daemonState: DaemonRuntimeState & { processedIdempotencyKeysCount: number };
+      tickResult: {
+        tickAt: string;
+        mandatesEvaluated: number;
+        newSignalsDetected: number;
+        workflowsLaunched: number;
+        workflowsResumed: number;
+        errors: string[];
+      } | null;
+    }>('/autonomous/daemon/control', { method: 'POST', body: JSON.stringify(body) }),
+  triggerCrashRecovery: () =>
+    request<{
+      recovery: { recoveredIds: string[]; exhaustedIds: string[]; summary: string };
+      daemonState: DaemonRuntimeState & { processedIdempotencyKeysCount: number };
+    }>('/autonomous/daemon/recover', { method: 'POST' }),
+
+  // Phase 11 — Herdr Multi-CLI Execution Fabric (Replaceable Provider + Vertical Agent Bindings)
+  getHerdrStatus: () =>
+    request<{
+      runtime: HerdrRuntimeStatus;
+      catalog: HerdrCliProfile[];
+      sessions: HerdrSession[];
+      registeredAgents: Agent[];
+      verticalCliBindings: Record<string, string>;
+      architecture: {
+        brain: string;
+        controlPlane: string;
+        executionFabric: Array<{ id: string; name: string; role: string; replaceable: boolean }>;
+      };
+    }>('/autonomous/herdr/status'),
+  bindVerticalToHerdrCli: (verticalId: string, cliId: string) =>
+    request<{ verticalId: string; cliId: string; verticalCliBindings: Record<string, string> }>(
+      '/autonomous/herdr/vertical-binding',
+      { method: 'PATCH', body: JSON.stringify({ verticalId, cliId }) },
+    ),
+  registerHerdrCliAgent: (cliId: string) =>
+    request<{ agent: Agent; alreadyRegistered: boolean }>('/autonomous/herdr/register-cli', {
+      method: 'POST',
+      body: JSON.stringify({ cliId }),
+    }),
+  routePlanToHerdr: (planId: string, spawnSessions: boolean) =>
+    request<{ planId: string; recommendations: HerdrRoutingRecommendation[]; createdSessions: HerdrSession[] }>(
+      '/autonomous/herdr/route-plan',
+      { method: 'POST', body: JSON.stringify({ planId, spawnSessions }) },
+    ),
+  spawnHerdrSession: (body: {
+    cliId: string;
+    projectId?: string;
+    repositoryId?: string;
+    verticalId?: string;
+    planId?: string;
+    title?: string;
+    initialPrompt?: string;
+  }) =>
+    request<{ session: HerdrSession }>('/autonomous/herdr/sessions', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  sendHerdrSessionPrompt: (sessionId: string, prompt: string) =>
+    request<{ session: HerdrSession; dispatch: { ok: boolean; notInstalled?: boolean; detail: string } }>(
+      `/autonomous/herdr/sessions/${encodeURIComponent(sessionId)}/send`,
+      { method: 'POST', body: JSON.stringify({ prompt }) },
+    ),
+  captureHerdrSessionOutput: (sessionId: string) =>
+    request<{ session: HerdrSession; captureOk: boolean; notInstalled: boolean }>(
+      `/autonomous/herdr/sessions/${encodeURIComponent(sessionId)}/capture`,
+      { method: 'POST' },
+    ),
+  collectHerdrSessionEvidence: (sessionId: string, planId?: string) =>
+    request<{ session: HerdrSession; evidence: HerdrStructuredEvidence }>(
+      `/autonomous/herdr/sessions/${encodeURIComponent(sessionId)}/collect-evidence`,
+      { method: 'POST', body: JSON.stringify({ planId }) },
+    ),
+  stopHerdrSession: (sessionId: string) =>
+    request<{ session: HerdrSession }>(`/autonomous/herdr/sessions/${encodeURIComponent(sessionId)}/stop`, {
+      method: 'POST',
+    }),
 };

@@ -45,7 +45,12 @@ import {
   verifyHmacSha256Signature,
   verifyPassword,
 } from './security';
+import { createAutonomousRouter } from './autonomous/router';
+import { AutonomousGovernorDaemon } from './autonomous/daemon';
+import { createHerdrFabricRouter } from './autonomous/herdrRouter';
+import { ingestWebhookPortfolioSignal } from './autonomous/portfolioMonitor';
 import { createBrainRouter } from './brain/router';
+import { createGovernorRouter } from './governor/router';
 import { createPhase9Router } from './intelligence/router';
 import { CommandCenterStore, type StoredUser } from './store';
 
@@ -57,7 +62,7 @@ interface AuthedRequest extends Request {
 
 const VALID_TASK_STATUSES: readonly TaskStatus[] = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done'];
 const VALID_TASK_PRIORITIES: readonly TaskPriority[] = ['critical', 'high', 'medium', 'low'];
-const VALID_AGENT_PROVIDERS: readonly AgentProvider[] = ['openhands', 'eros', 'mcp', 'claude_code', 'codex'];
+const VALID_AGENT_PROVIDERS: readonly AgentProvider[] = ['openhands', 'herdr', 'eros', 'mcp', 'claude_code', 'codex'];
 const VALID_AGENT_TYPES: readonly AgentType[] = ['coding', 'devops', 'review', 'mcp', 'orchestrator'];
 const VALID_APPROVAL_TYPES: readonly ApprovalType[] = ['plan', 'pull_request', 'critical_file_edit', 'deployment', 'access_change', 'policy_change'];
 const VALID_RISKS: readonly RiskLevel[] = ['low', 'medium', 'high', 'critical'];
@@ -89,7 +94,11 @@ function clientIp(req: Request): string {
   return req.socket.remoteAddress || 'unknown';
 }
 
-export function createApiRouter(store: CommandCenterStore, sessions = new SessionManager()): Router {
+export function createApiRouter(
+  store: CommandCenterStore,
+  sessions = new SessionManager(),
+  daemon?: AutonomousGovernorDaemon,
+): Router {
   const router = express.Router();
   const apiLimiter = new RateLimiter();
   const authLimiter = new RateLimiter();
@@ -401,17 +410,39 @@ export function createApiRouter(store: CommandCenterStore, sessions = new Sessio
     const deliveryId = str(req.headers['x-github-delivery'], 80) || randomUUID().slice(0, 8);
     // Mark matching Project Intelligence indexes as stale on push / pull_request merge events
     const repoFullName = str(req.body?.repository?.full_name, 220).toLowerCase();
-    if (repoFullName && (eventName === 'push' || eventName === 'pull_request')) {
+    if (repoFullName && (eventName === 'push' || eventName === 'pull_request' || eventName === 'workflow_run' || eventName === 'issues')) {
       const state = store.getState();
-      for (const repo of state.repositories) {
-        if (repo.fullName.toLowerCase() === repoFullName && repo.indexStatus === 'indexed') {
-          repo.indexStatus = 'stale';
+      if (eventName === 'push' || eventName === 'pull_request') {
+        for (const repo of state.repositories) {
+          if (repo.fullName.toLowerCase() === repoFullName && repo.indexStatus === 'indexed') {
+            repo.indexStatus = 'stale';
+          }
+        }
+        for (const idx of state.projectIndexes) {
+          if (idx.repositoryFullName.toLowerCase() === repoFullName && idx.status === 'indexed') {
+            idx.status = 'stale';
+          }
         }
       }
-      for (const idx of state.projectIndexes) {
-        if (idx.repositoryFullName.toLowerCase() === repoFullName && idx.status === 'indexed') {
-          idx.status = 'stale';
-        }
+      const conclusion = str(req.body?.workflow_run?.conclusion, 40);
+      if (eventName === 'workflow_run' && (conclusion === 'failure' || conclusion === 'timed_out')) {
+        ingestWebhookPortfolioSignal(store, {
+          source: 'github_webhook',
+          repositoryFullName: repoFullName,
+          eventName: 'workflow_run_failure',
+          severity: 'high',
+          title: `GitHub Actions failed: ${str(req.body?.workflow_run?.name, 120) || 'CI Pipeline'}`,
+          detail: `Webhook delivery ${deliveryId} reported workflow conclusion="${conclusion}".`,
+        });
+      } else if (eventName === 'push') {
+        ingestWebhookPortfolioSignal(store, {
+          source: 'github_webhook',
+          repositoryFullName: repoFullName,
+          eventName: 'push',
+          severity: 'low',
+          title: `Repository push received on ${repoFullName}`,
+          detail: `Webhook delivery ${deliveryId} invalidated AST index and queued autonomous verification.`,
+        });
       }
     }
     store.appendAudit({
@@ -2349,6 +2380,15 @@ export function createApiRouter(store: CommandCenterStore, sessions = new Sessio
 
   // Phase 9 — Project Intelligence, Incremental Indexing, Multi-Agent Parallel DAG, Workspaces & Review
   router.use(createPhase9Router(store, brainHelpers));
+
+  // Phase 10 — Engineering Governor, Policy Authority, Agent Skills & Capability Registry, SBOM & Benchmark
+  router.use(createGovernorRouter(store, brainHelpers));
+
+  // Phase 11 — Live Autonomous Engineering (Capabilities, Model Comparison, Mandates, Closed-Loop, Daemon)
+  router.use(createAutonomousRouter(store, brainHelpers, daemon));
+
+  // Phase 11 — Herdr Multi-CLI Execution Fabric Provider (Replaceable Adapter)
+  router.use(createHerdrFabricRouter(store, brainHelpers));
 
   return router;
 }

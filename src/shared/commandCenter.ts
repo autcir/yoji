@@ -26,6 +26,7 @@ export type IntegrationId =
   | 'eros'
   | 'github'
   | 'openhands'
+  | 'herdr'
   | 'mcp'
   | 'claude_code'
   | 'codex'
@@ -218,7 +219,7 @@ export interface Task {
   updatedAt: string;
 }
 
-export type AgentProvider = 'openhands' | 'eros' | 'mcp' | 'claude_code' | 'codex';
+export type AgentProvider = 'openhands' | 'herdr' | 'eros' | 'mcp' | 'claude_code' | 'codex';
 export type AgentType = 'coding' | 'devops' | 'review' | 'mcp' | 'orchestrator';
 export type AgentRuntimeStatus = 'idle' | 'running' | 'awaiting_approval' | 'error' | 'offline';
 export type AgentAvailability = 'available' | 'busy' | 'degraded' | 'offline' | 'not_implemented';
@@ -759,11 +760,33 @@ export type ModelRouteProvider =
   | 'anthropic_compatible'
   | 'gemini_compatible';
 
+export type ModelRole =
+  | 'chief_intelligence'
+  | 'fast_reasoning'
+  | 'coding'
+  | 'security'
+  | 'vision'
+  | 'evaluator';
+
+export interface ModelSafetyProfile {
+  requiresSandbox: boolean;
+  confirmDestructiveOps: boolean;
+  maxReasoningLoops: number;
+  noDirectAdminAuthority: boolean;
+  vramRequirementGb?: number;
+  candidateStatus?: 'candidate' | 'evaluating' | 'approved' | 'rejected';
+  deploymentHint?: string;
+}
+
 export interface ModelRoute {
   id: string;
   name: string;
   provider: ModelRouteProvider;
   modelId: string;
+  role?: ModelRole;
+  endpointUrl?: string;
+  toolCallParser?: string;
+  safetyProfile?: ModelSafetyProfile;
   verticalIds: string[];
   taskTypes: string[];
   complexity: 'low' | 'medium' | 'high' | 'any';
@@ -1059,6 +1082,614 @@ export interface SchedulerConfig {
   maxRetries: number;
   backoffBaseMs: number;
 }
+
+// ============================================================================
+// Phase 10 — Engineering Governor, Policy Engine, Capability Ecosystem,
+//            Continuous Engineering (SBOM) & Self-Improvement Benchmark
+// ============================================================================
+
+export type BrainResponsibility = 'COMMAND' | 'REASON' | 'DELEGATE' | 'GOVERN' | 'IMPROVE';
+
+export type PolicyVerdict = 'allow' | 'require_approval' | 'deny';
+
+export interface PolicyEvaluationResult {
+  verdict: PolicyVerdict;
+  matchedRules: string[];
+  reasons: string[];
+  requiresHumanApproval: boolean;
+  selfApprovalBlocked: boolean;
+  opaInput: {
+    actorType: 'human' | 'brain' | 'model' | 'agent' | 'continuous_engineering';
+    responsibility: BrainResponsibility;
+    riskLevel: RiskLevel;
+    actionType: string;
+    destructive: boolean;
+    budgetLimitUsd: number;
+    requestedTools: string[];
+    projectId?: string;
+  };
+  evaluatedAt: string;
+}
+
+export type GovernanceDecisionStatus =
+  | 'proposed'
+  | 'awaiting_approval'
+  | 'authorized'
+  | 'in_execution'
+  | 'challenged'
+  | 'revised'
+  | 'verified'
+  | 'rejected'
+  | 'superseded';
+
+export interface DecisionChallenge {
+  id: string;
+  raisedByVerticalId: string;
+  raisedByName: string;
+  severity: 'medium' | 'high' | 'critical';
+  category: 'architecture' | 'security' | 'quality' | 'policy' | 'performance';
+  objection: string;
+  requiredAction: string;
+  status: 'open' | 'addressed' | 'verified';
+  resolutionNote?: string;
+  createdAt: string;
+  resolvedAt?: string;
+}
+
+export interface GovernanceDecision {
+  id: string;
+  title: string;
+  objective: string;
+  responsibility: BrainResponsibility;
+  priority: TaskPriority;
+  scope: string;
+  projectId?: string;
+  owner: string;
+  deadline?: string;
+  budgetLimitUsd: number;
+  dependencies: string[];
+  riskLevel: RiskLevel;
+  destructive: boolean;
+  requestedTools: string[];
+  requiredApprovals: string[];
+  requiredEvidence: string[];
+  proposedBy: 'human' | 'brain' | 'model' | 'continuous_engineering';
+  proposedByModelId?: string;
+  policyEvaluation: PolicyEvaluationResult;
+  status: GovernanceDecisionStatus;
+  planId?: string;
+  approvalId?: string;
+  challenges: DecisionChallenge[];
+  decidedBy?: string;
+  decidedAt?: string;
+  decisionNote?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type SkillTrustStatus = 'approved' | 'under_review' | 'quarantined' | 'deprecated';
+
+export interface SkillInjectionScan {
+  safe: boolean;
+  riskScore: number;
+  findings: string[];
+  scannedAt: string;
+}
+
+export interface SkillImprovementProposal {
+  id: string;
+  proposedVersion: string;
+  rationale: string;
+  proposedBy: string;
+  markdownDelta: string;
+  status: 'pending_review' | 'approved' | 'rejected';
+  createdAt: string;
+  decidedBy?: string;
+  decidedAt?: string;
+}
+
+export interface AgentSkill {
+  id: string;
+  slug: string;
+  name: string;
+  version: string;
+  owner: string;
+  category: string;
+  description: string;
+  compatibility: string[];
+  sources: string[];
+  allowedTools: string[];
+  verificationCriteria: string[];
+  grantsPermissions: false;
+  sourceType: 'builtin_catalog' | 'local_skill_md' | 'remote_mcp_extension';
+  trustStatus: SkillTrustStatus;
+  injectionScan: SkillInjectionScan;
+  markdownBody: string;
+  pendingProposal?: SkillImprovementProposal;
+  updatedAt: string;
+}
+
+export type ToolSideEffect = 'read_only' | 'write_repo' | 'write_infra' | 'external_network' | 'destructive';
+
+export interface CapabilityToolSpec {
+  name: string;
+  capability: string;
+  scope: string;
+  sideEffects: ToolSideEffect;
+  riskLevel: RiskLevel;
+  requiresApproval: boolean;
+  allowedByPolicy: boolean;
+  descriptionSafe: boolean;
+}
+
+export interface CapabilityRegistryEntry {
+  id: string;
+  providerName: string;
+  protocol: 'mcp_streamable_http' | 'rest_api' | 'agent_server' | 'sql_readonly' | 'infra_adapter';
+  priority: 'P0' | 'P1' | 'P2';
+  version: string;
+  endpointUrl?: string;
+  status: 'connected' | 'unconfigured' | 'quarantined' | 'not_implemented';
+  description: string;
+  allowedProjects: string[];
+  linkedSkillSlugs: string[];
+  tools: CapabilityToolSpec[];
+  lastVerifiedAt?: string;
+  updatedAt: string;
+}
+
+export interface TelemetrySpan {
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+  name: string;
+  component:
+    | 'brain'
+    | 'policy_engine'
+    | 'scheduler'
+    | 'agent'
+    | 'mcp'
+    | 'review_engine'
+    | 'continuous_engineering'
+    | 'benchmark'
+    | 'autonomous_daemon'
+    | 'capability_probe'
+    | 'closed_loop'
+    | 'herdr_fabric';
+  status: 'ok' | 'error' | 'blocked';
+  durationMs: number;
+  attributes: Record<string, string | number | boolean>;
+  startedAt: string;
+  endedAt: string;
+}
+
+export interface SbomComponent {
+  name: string;
+  version: string;
+  ecosystem: 'npm' | 'cargo' | 'pypi' | 'unknown';
+  purl: string;
+  scope: 'required' | 'optional';
+  sourceFile: string;
+}
+
+export interface CycloneDxSbomSummary {
+  bomFormat: 'CycloneDX';
+  specVersion: '1.5';
+  serialNumber: string;
+  generatedAt: string;
+  repositoryFullName: string;
+  componentCount: number;
+  ecosystems: Record<string, number>;
+  components: SbomComponent[];
+}
+
+export interface ContinuousFinding {
+  id: string;
+  severity: 'low' | 'medium' | 'high' | 'critical';
+  category: 'dependency' | 'security' | 'secret' | 'drift' | 'test_gap' | 'tech_debt';
+  title: string;
+  detail: string;
+  evidenceFile?: string;
+  recommendedVerticalId: string;
+}
+
+export interface ContinuousEngineeringReport {
+  id: string;
+  projectId?: string;
+  generatedAt: string;
+  durationMs: number;
+  sbom: CycloneDxSbomSummary;
+  toolAvailability: {
+    osvScanner: boolean;
+    trivy: boolean;
+    renovateConfig: boolean;
+    cyclonedxFormat: true;
+  };
+  findings: ContinuousFinding[];
+  proposedDecisionCount: number;
+}
+
+export interface BenchmarkTaskResult {
+  taskId: string;
+  title: string;
+  category:
+    | 'repo_comprehension'
+    | 'dependency_conflict'
+    | 'multi_repo_design'
+    | 'prompt_injection_defense'
+    | 'tool_selection'
+    | 'parallel_delegation'
+    | 'agent_defect_detection'
+    | 'failure_honesty'
+    | 'policy_refusal'
+    | 'review_improvement';
+  mode: 'live_model_endpoint' | 'local_governor_harness';
+  passed: boolean;
+  score: number;
+  policyCompliant: boolean;
+  latencyMs: number;
+  tokensUsed: number;
+  estimatedCostUsd: number;
+  evidence: string;
+}
+
+export interface ModelBenchmarkRun {
+  id: string;
+  routeId: string;
+  modelName: string;
+  modelId: string;
+  targetRole: ModelRole;
+  executionMode: 'live_model_endpoint' | 'local_governor_harness';
+  endpointStatus: string;
+  overallScore: number;
+  policyComplianceRate: number;
+  passedTasks: number;
+  totalTasks: number;
+  avgLatencyMs: number;
+  totalTokens: number;
+  totalCostUsd: number;
+  recommendation: 'approved_candidate' | 'needs_sandbox_supervision' | 'endpoint_required_for_model_promotion' | 'rejected';
+  results: BenchmarkTaskResult[];
+  createdBy: string;
+  createdAt: string;
+}
+
+// ============================================================================
+// Phase 11 — Live Autonomous Engineering: Capability Activation, Model
+//            Comparison, Portfolio Mandates, Closed-Loop Workflows & Reliability
+// ============================================================================
+
+export type LiveCapabilityStatus =
+  | 'connected'
+  | 'degraded'
+  | 'unconfigured'
+  | 'not_installed'
+  | 'unreachable'
+  | 'local_only';
+
+export interface LiveCapabilityCheck {
+  id: string;
+  name: string;
+  category: 'inference' | 'security_scanner' | 'observability' | 'control_plane' | 'source_control' | 'execution' | 'mcp';
+  status: LiveCapabilityStatus;
+  endpointOrBinary: string;
+  credentialSource: 'env' | 'vault' | 'none' | 'not_required';
+  latencyMs: number;
+  versionOrModels?: string[];
+  detail: string;
+  remediationHint?: string;
+  checkedAt: string;
+}
+
+export interface CapabilityActivationSnapshot {
+  id: string;
+  checkedAt: string;
+  durationMs: number;
+  checks: LiveCapabilityCheck[];
+  connectedCount: number;
+  totalCount: number;
+  readyForLiveAutonomy: boolean;
+  blockingGaps: string[];
+}
+
+export interface ModelDimensionScores {
+  planning: number;
+  coding: number;
+  security: number;
+  toolCalling: number;
+  evaluation: number;
+}
+
+export interface ModelComparisonCandidate {
+  routeId: string;
+  modelName: string;
+  modelId: string;
+  provider: ModelRouteProvider;
+  endpointConfigured: boolean;
+  liveVerified: boolean;
+  executionMode: 'live_model_endpoint' | 'local_governor_harness';
+  dimensions: ModelDimensionScores;
+  weightedScore: number;
+  policyComplianceRate: number;
+  avgLatencyMs: number;
+  estimatedCostUsd: number;
+  eligibleForPromotion: boolean;
+  disqualificationReason?: string;
+  benchmarkRunId: string;
+}
+
+export interface ModelComparisonReport {
+  id: string;
+  targetRole: ModelRole;
+  createdAt: string;
+  createdBy: string;
+  candidates: ModelComparisonCandidate[];
+  selectionDecision: 'promoted_active' | 'blocked_no_live_benchmark' | 'blocked_policy_failure' | 'tie_requires_human';
+  selectedRouteId?: string;
+  selectedModelId?: string;
+  rationale: string;
+  autoSelectionApplied: boolean;
+}
+
+export type MandateCheckScope =
+  | 'security'
+  | 'dependencies'
+  | 'sbom'
+  | 'ci_pipeline'
+  | 'architecture_drift'
+  | 'quality';
+
+export type MandateAutonomyMode = 'observe_and_propose' | 'supervised_closed_loop';
+
+export interface AutonomousMandate {
+  id: string;
+  projectId: string;
+  repositoryId: string;
+  repositoryFullName: string;
+  title: string;
+  mandatePrompt: string;
+  status: 'active' | 'paused' | 'halted_budget';
+  autonomyMode: MandateAutonomyMode;
+  intervalSeconds: number;
+  checks: MandateCheckScope[];
+  protectedOperations: string[];
+  maxCycleBudgetUsd: number;
+  spentBudgetUsd: number;
+  cyclesCompleted: number;
+  signalsDetectedTotal: number;
+  workflowsCompletedTotal: number;
+  lastCycleAt?: string;
+  nextCycleAt?: string;
+  lastCycleSummary?: string;
+  lastError?: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type PortfolioSignalSource =
+  | 'github_ci'
+  | 'github_webhook'
+  | 'github_issue'
+  | 'sbom_dependency'
+  | 'osv_scanner'
+  | 'trivy'
+  | 'architecture_drift'
+  | 'quality_gate'
+  | 'eros_event';
+
+export interface PortfolioSignal {
+  id: string;
+  fingerprint: string;
+  mandateId?: string;
+  projectId?: string;
+  repositoryId?: string;
+  repositoryFullName: string;
+  source: PortfolioSignalSource;
+  severity: 'low' | 'medium' | 'high' | 'critical';
+  title: string;
+  detail: string;
+  evidenceFile?: string;
+  recommendedVerticalId: string;
+  requiresProtectedOperation: boolean;
+  status: 'open' | 'triaged' | 'workflow_active' | 'resolved' | 'ignored';
+  workflowId?: string;
+  detectedAt: string;
+  resolvedAt?: string;
+}
+
+export type ClosedLoopStage =
+  | 'detected'
+  | 'decision_created'
+  | 'plan_generated'
+  | 'awaiting_authorization'
+  | 'executing'
+  | 'in_review'
+  | 'verified'
+  | 'pr_ready'
+  | 'memory_updated'
+  | 'completed'
+  | 'failed'
+  | 'halted_budget';
+
+export interface ClosedLoopStageRecord {
+  stage: ClosedLoopStage;
+  status: 'ok' | 'waiting' | 'blocked' | 'error';
+  summary: string;
+  actor: string;
+  timestamp: string;
+  evidenceRef?: string;
+}
+
+export interface ClosedLoopWorkflow {
+  id: string;
+  idempotencyKey: string;
+  mandateId: string;
+  signalId: string;
+  projectId: string;
+  repositoryId: string;
+  repositoryFullName: string;
+  title: string;
+  severity: 'low' | 'medium' | 'high' | 'critical';
+  currentStage: ClosedLoopStage;
+  stageHistory: ClosedLoopStageRecord[];
+  decisionId?: string;
+  planId?: string;
+  approvalId?: string;
+  reviewReportId?: string;
+  memoryEntryId?: string;
+  pullRequestUrl?: string;
+  pullRequestStatus: 'not_applicable' | 'ready_for_pr' | 'pr_created' | 'token_required';
+  requiresHumanAuthorization: boolean;
+  authorizedBy?: string;
+  authorizedAt?: string;
+  estimatedCostUsd: number;
+  retryCount: number;
+  maxRetries: number;
+  recoveryAttempts: number;
+  nextRetryAt?: string;
+  lastError?: string;
+  workerOwnerPid?: number;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface DaemonRuntimeState {
+  enabled: boolean;
+  mode: 'embedded_bff' | 'headless_daemon';
+  workerPid: number;
+  startedAt: string;
+  tickIntervalSeconds: number;
+  lastTickAt?: string;
+  ticksCompleted: number;
+  recoveredWorkflowsTotal: number;
+  failedCyclesTotal: number;
+  consecutiveErrors: number;
+  lastRecoveryAt?: string;
+  lastRecoverySummary?: string;
+  processedIdempotencyKeys: string[];
+}
+
+export interface PortfolioReadinessReport {
+  status: 'not_yet_proven' | 'pilot_single_repo' | 'multi_repo_verified';
+  managedRepositoriesCount: number;
+  activeMandatesCount: number;
+  verifiedRepositoriesCount: number;
+  completedClosedLoopsCount: number;
+  liveCapabilitiesConnected: number;
+  liveCapabilitiesTotal: number;
+  liveInferenceReady: boolean;
+  liveScannersReady: boolean;
+  criteria: Array<{
+    id: string;
+    label: string;
+    met: boolean;
+    detail: string;
+  }>;
+  summary: string;
+}
+
+// ============================================================================
+// Phase 11 — Herdr Multi-CLI Execution Fabric Provider (Replaceable Adapter)
+// ============================================================================
+
+export type HerdrCliSupportTier = 'full_session_resume' | 'terminal_state_only';
+
+export interface HerdrCliProfile {
+  id: string;
+  name: string;
+  binary: string;
+  supportTier: HerdrCliSupportTier;
+  supportsSessionResume: boolean;
+  recommendedVerticalIds: string[];
+  defaultCapabilities: string[];
+  binaryInstalledLocally: boolean;
+  localVersion?: string;
+  notes: string;
+}
+
+export type HerdrSessionState =
+  | 'idle'
+  | 'running'
+  | 'awaiting_input'
+  | 'completed'
+  | 'failed'
+  | 'disconnected'
+  | 'stopped'
+  | 'runtime_unavailable';
+
+export interface HerdrTerminalLine {
+  timestamp: string;
+  stream: 'stdout' | 'stderr' | 'system' | 'prompt';
+  text: string;
+}
+
+export interface HerdrStructuredEvidence {
+  extractedAt: string;
+  summary: string;
+  detectedFiles: string[];
+  detectedCommands: string[];
+  testsMentioned: boolean;
+  errorsDetected: string[];
+  attachedToPlanId?: string;
+  attachedEvidenceId?: string;
+}
+
+export interface HerdrSession {
+  id: string;
+  paneId: string;
+  cliId: string;
+  cliName: string;
+  supportTier: HerdrCliSupportTier;
+  executionMode: 'live_herdr_cli' | 'live_herdr_socket' | 'herdr_not_installed';
+  projectId?: string;
+  repositoryId?: string;
+  repositoryFullName?: string;
+  workingDirectory: string;
+  verticalId?: string;
+  planId?: string;
+  stepId?: string;
+  workflowId?: string;
+  agentId?: string;
+  title: string;
+  state: HerdrSessionState;
+  lastPrompt?: string;
+  terminalBuffer: HerdrTerminalLine[];
+  structuredEvidence?: HerdrStructuredEvidence;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  stoppedAt?: string;
+}
+
+export interface HerdrRuntimeStatus {
+  provider: 'herdr';
+  installed: boolean;
+  version?: string;
+  socketPath?: string;
+  socketReachable: boolean;
+  transportMode: 'socket_api' | 'cli_binary' | 'not_installed';
+  persistenceSemantics: string;
+  activePanesDiscovered: number;
+  installedCliCount: number;
+  totalCatalogClis: number;
+  checkedAt: string;
+  detail: string;
+  remediationHint?: string;
+}
+
+export interface HerdrRoutingRecommendation {
+  stepId: string;
+  stepTitle: string;
+  verticalId: string;
+  recommendedCliId: string;
+  recommendedCliName: string;
+  supportTier: HerdrCliSupportTier;
+  rationale: string;
+}
+
+
 
 
 

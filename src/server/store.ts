@@ -4,23 +4,35 @@ import { dirname, resolve } from 'node:path';
 import type {
   Agent,
   AgentRun,
+  AgentSkill,
   Approval,
   AuditEvent,
   AuditVerifyResult,
+  AutonomousMandate,
   BrainSession,
   BudgetLimit,
+  CapabilityActivationSnapshot,
+  CapabilityRegistryEntry,
+  ClosedLoopWorkflow,
+  ContinuousEngineeringReport,
+  DaemonRuntimeState,
   EngineeringVertical,
   ExecutionWorkspace,
+  GovernanceDecision,
   GovernancePolicy,
+  HerdrSession,
   Incident,
   IntegrationId,
   IntegrationPublic,
   IntegrationStatus,
   KnowledgeDocument,
   MemoryEntry,
+  ModelBenchmarkRun,
+  ModelComparisonReport,
   ModelRoute,
   OrchestrationPlan,
   Organization,
+  PortfolioSignal,
   Project,
   ProjectIntelligenceIndex,
   Repository,
@@ -30,10 +42,13 @@ import type {
   Task,
   Team,
   TeamNotification,
+  TelemetrySpan,
   UserPublic,
 } from '../shared/commandCenter';
 import { createDefaultVerticals } from './brain/verticals';
 import { DEFAULT_SCHEDULER_CONFIG } from './execution/scheduler';
+import { createDefaultModelRoleRoutes } from './governor/benchmarkHarness';
+import { createDefaultAgentSkills, createDefaultCapabilities } from './governor/skillsCatalog';
 import { computeAuditHash, hashPassword, redactSecrets, sealSecret, unsealSecret } from './security';
 
 export interface StoredUser extends UserPublic {
@@ -84,6 +99,26 @@ export interface PersistedState {
   workspaces: ExecutionWorkspace[];
   reviewReports: ReviewReport[];
   schedulerConfig: SchedulerConfig;
+  governanceDecisions: GovernanceDecision[];
+  agentSkills: AgentSkill[];
+  capabilities: CapabilityRegistryEntry[];
+  telemetrySpans: TelemetrySpan[];
+  continuousReports: ContinuousEngineeringReport[];
+  benchmarkRuns: ModelBenchmarkRun[];
+  // Phase 11 — Live Autonomous Engineering & Herdr Multi-CLI Execution Fabric
+  capabilitySnapshots: CapabilityActivationSnapshot[];
+  modelComparisonReports: ModelComparisonReport[];
+  autonomousMandates: AutonomousMandate[];
+  portfolioSignals: PortfolioSignal[];
+  closedLoopWorkflows: ClosedLoopWorkflow[];
+  daemonState: DaemonRuntimeState;
+  herdrSessions: HerdrSession[];
+  verticalCliBindings: Record<string, string>;
+  sealedModelSecrets: Record<string, string>;
+  otlpConfig: {
+    endpointUrl?: string;
+    sealedAuthHeader?: string;
+  };
 }
 
 function nowIso(): string {
@@ -121,6 +156,15 @@ function defaultIntegrations(): StoredIntegration[] {
       status: ohUrl ? 'connected' : 'unconfigured',
       endpointUrl: ohUrl,
       capabilities: ['dispatch_run', 'stop_run', 'event_stream', 'health_check'],
+    },
+    {
+      id: 'herdr',
+      name: 'Herdr Multi-CLI Execution Fabric',
+      tier: 'P0',
+      description: 'Replaceable multi-CLI agent runtime & persistent terminal multiplexer (Claude Code, Codex CLI, OpenCode, Gemini CLI, etc.).',
+      status: 'unconfigured',
+      endpointUrl: process.env.HERDR_SOCKET_PATH?.trim() || undefined,
+      capabilities: ['multi_cli_panes', 'session_resume', 'prompt_dispatch', 'terminal_capture', 'evidence_extraction'],
     },
     {
       id: 'mcp',
@@ -228,11 +272,51 @@ function createEmptyState(): PersistedState {
     brainSessions: [],
     orchestrationPlans: [],
     memoryEntries: [],
-    modelRoutes: [],
+    modelRoutes: createDefaultModelRoleRoutes(),
     projectIndexes: [],
     workspaces: [],
     reviewReports: [],
     schedulerConfig: { ...DEFAULT_SCHEDULER_CONFIG },
+    governanceDecisions: [],
+    agentSkills: createDefaultAgentSkills(),
+    capabilities: createDefaultCapabilities(),
+    telemetrySpans: [],
+    continuousReports: [],
+    benchmarkRuns: [],
+    capabilitySnapshots: [],
+    modelComparisonReports: [],
+    autonomousMandates: [],
+    portfolioSignals: [],
+    closedLoopWorkflows: [],
+    daemonState: {
+      enabled: process.env.AUTCIR_AUTONOMOUS_DAEMON_ENABLED === 'true',
+      mode: 'embedded_bff',
+      workerPid: process.pid,
+      startedAt: ts,
+      tickIntervalSeconds: Math.max(15, Number(process.env.AUTCIR_DAEMON_TICK_SECONDS || 60) || 60),
+      ticksCompleted: 0,
+      recoveredWorkflowsTotal: 0,
+      failedCyclesTotal: 0,
+      consecutiveErrors: 0,
+      processedIdempotencyKeys: [],
+    },
+    herdrSessions: [],
+    verticalCliBindings: {
+      'v01-architecture': 'gemini-cli',
+      'v02-backend': 'claude-code',
+      'v03-frontend': 'codex-cli',
+      'v04-security': 'opencode',
+      'v05-devops': 'github-copilot-cli',
+      'v06-database': 'claude-code',
+      'v07-qa': 'codex-cli',
+      'v08-ai-agents': 'gemini-cli',
+      'v09-code-review': 'opencode',
+      'v10-product-ux': 'cursor-agent',
+      'v11-documentation': 'gemini-cli',
+      'v12-release': 'github-copilot-cli',
+    },
+    sealedModelSecrets: {},
+    otlpConfig: {},
   };
 }
 
@@ -284,13 +368,53 @@ export class CommandCenterStore {
             brainSessions: Array.isArray(parsed.brainSessions) ? parsed.brainSessions : [],
             orchestrationPlans: Array.isArray(parsed.orchestrationPlans) ? parsed.orchestrationPlans : [],
             memoryEntries: Array.isArray(parsed.memoryEntries) ? parsed.memoryEntries : [],
-            modelRoutes: Array.isArray(parsed.modelRoutes) ? parsed.modelRoutes : [],
+            modelRoutes:
+              Array.isArray(parsed.modelRoutes) && parsed.modelRoutes.length > 0
+                ? parsed.modelRoutes
+                : base.modelRoutes,
             projectIndexes: Array.isArray(parsed.projectIndexes) ? parsed.projectIndexes : [],
             workspaces: Array.isArray(parsed.workspaces) ? parsed.workspaces : [],
             reviewReports: Array.isArray(parsed.reviewReports) ? parsed.reviewReports : [],
             schedulerConfig: parsed.schedulerConfig
               ? { ...DEFAULT_SCHEDULER_CONFIG, ...parsed.schedulerConfig }
               : { ...DEFAULT_SCHEDULER_CONFIG },
+            governanceDecisions: Array.isArray(parsed.governanceDecisions) ? parsed.governanceDecisions : [],
+            agentSkills:
+              Array.isArray(parsed.agentSkills) && parsed.agentSkills.length > 0
+                ? parsed.agentSkills
+                : base.agentSkills,
+            capabilities:
+              Array.isArray(parsed.capabilities) && parsed.capabilities.length > 0
+                ? parsed.capabilities
+                : base.capabilities,
+            telemetrySpans: Array.isArray(parsed.telemetrySpans) ? parsed.telemetrySpans : [],
+            continuousReports: Array.isArray(parsed.continuousReports) ? parsed.continuousReports : [],
+            benchmarkRuns: Array.isArray(parsed.benchmarkRuns) ? parsed.benchmarkRuns : [],
+            capabilitySnapshots: Array.isArray(parsed.capabilitySnapshots) ? parsed.capabilitySnapshots : [],
+            modelComparisonReports: Array.isArray(parsed.modelComparisonReports) ? parsed.modelComparisonReports : [],
+            autonomousMandates: Array.isArray(parsed.autonomousMandates) ? parsed.autonomousMandates : [],
+            portfolioSignals: Array.isArray(parsed.portfolioSignals) ? parsed.portfolioSignals : [],
+            closedLoopWorkflows: Array.isArray(parsed.closedLoopWorkflows) ? parsed.closedLoopWorkflows : [],
+            daemonState: parsed.daemonState
+              ? {
+                  ...base.daemonState,
+                  ...parsed.daemonState,
+                  processedIdempotencyKeys: Array.isArray(parsed.daemonState.processedIdempotencyKeys)
+                    ? parsed.daemonState.processedIdempotencyKeys
+                    : [],
+                }
+              : base.daemonState,
+            herdrSessions: Array.isArray(parsed.herdrSessions) ? parsed.herdrSessions : [],
+            verticalCliBindings:
+              parsed.verticalCliBindings && typeof parsed.verticalCliBindings === 'object'
+                ? { ...base.verticalCliBindings, ...parsed.verticalCliBindings }
+                : base.verticalCliBindings,
+            sealedModelSecrets:
+              parsed.sealedModelSecrets && typeof parsed.sealedModelSecrets === 'object'
+                ? parsed.sealedModelSecrets
+                : {},
+            otlpConfig:
+              parsed.otlpConfig && typeof parsed.otlpConfig === 'object' ? parsed.otlpConfig : {},
           };
         }
       }
@@ -356,6 +480,69 @@ export class CommandCenterStore {
       entry.sealedSecret = sealSecret(secret.trim(), `integration:${id}`);
     } else {
       delete entry.sealedSecret;
+    }
+    this.save();
+  }
+
+  // Phase 11 — Sealed server-side credentials for Model Routes & OTLP Collector
+  getModelRouteSecret(routeId: string): string | null {
+    const sealed = this.state.sealedModelSecrets[routeId];
+    if (sealed) {
+      const unsealed = unsealSecret(sealed, `model_route:${routeId}`);
+      if (unsealed) return unsealed;
+    }
+    if (routeId === 'mrt-chief-inkling-2-mini') {
+      return process.env.INKLING_VLLM_API_KEY?.trim() || null;
+    }
+    return null;
+  }
+
+  getModelRouteSecretSource(routeId: string): 'vault' | 'env' | 'none' {
+    const sealed = this.state.sealedModelSecrets[routeId];
+    if (sealed && unsealSecret(sealed, `model_route:${routeId}`)) return 'vault';
+    if (routeId === 'mrt-chief-inkling-2-mini' && process.env.INKLING_VLLM_API_KEY?.trim()) return 'env';
+    return 'none';
+  }
+
+  setModelRouteSecret(routeId: string, secret: string | null): void {
+    if (secret && secret.trim()) {
+      this.state.sealedModelSecrets[routeId] = sealSecret(secret.trim(), `model_route:${routeId}`);
+    } else {
+      delete this.state.sealedModelSecrets[routeId];
+    }
+    this.save();
+  }
+
+  getOtlpEndpoint(): string | null {
+    return this.state.otlpConfig.endpointUrl?.trim() || process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() || null;
+  }
+
+  getOtlpAuthHeader(): string | null {
+    const sealed = this.state.otlpConfig.sealedAuthHeader;
+    if (sealed) {
+      const unsealed = unsealSecret(sealed, 'observability:otlp');
+      if (unsealed) return unsealed;
+    }
+    return process.env.OTEL_EXPORTER_OTLP_HEADERS?.trim() || null;
+  }
+
+  getOtlpCredentialSource(): 'vault' | 'env' | 'none' {
+    const sealed = this.state.otlpConfig.sealedAuthHeader;
+    if (sealed && unsealSecret(sealed, 'observability:otlp')) return 'vault';
+    if (process.env.OTEL_EXPORTER_OTLP_HEADERS?.trim()) return 'env';
+    return 'none';
+  }
+
+  setOtlpConfig(endpointUrl?: string, authHeader?: string): void {
+    if (endpointUrl !== undefined) {
+      const cleaned = endpointUrl.trim();
+      if (cleaned) this.state.otlpConfig.endpointUrl = cleaned;
+      else delete this.state.otlpConfig.endpointUrl;
+    }
+    if (authHeader !== undefined) {
+      const cleaned = authHeader.trim();
+      if (cleaned) this.state.otlpConfig.sealedAuthHeader = sealSecret(cleaned, 'observability:otlp');
+      else delete this.state.otlpConfig.sealedAuthHeader;
     }
     this.save();
   }

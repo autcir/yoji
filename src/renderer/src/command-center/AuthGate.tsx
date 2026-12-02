@@ -2,15 +2,17 @@ import { useState, type FormEvent, type ReactElement } from 'react';
 import { Lock, ShieldCheck, Sun, Moon } from 'lucide-react';
 import type { AuthStatus, UserPublic } from '../../../shared/commandCenter';
 import { api, setSessionToken } from './apiClient';
+import { getThemeById, type AutCirThemeId } from './themes';
 
 interface AuthGateProps {
   status: AuthStatus;
-  theme: 'dark' | 'light';
+  theme: AutCirThemeId;
   onToggleTheme: () => void;
   onAuthenticated: (user: UserPublic) => void;
 }
 
 export function AuthGate({ status, theme, onToggleTheme, onAuthenticated }: AuthGateProps): ReactElement {
+  const themeMode = getThemeById(theme).mode;
   const isClaimMode = !status.claimed;
   const [organizationName, setOrganizationName] = useState(status.organizationName || 'AutCir Engineering');
   const [name, setName] = useState('');
@@ -48,7 +50,7 @@ export function AuthGate({ status, theme, onToggleTheme, onAuthenticated }: Auth
             </div>
           </div>
           <button type="button" className="cc-btn cc-btn-ghost cc-btn-sm" onClick={onToggleTheme} title="Toggle theme">
-            {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+            {themeMode === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
           </button>
         </div>
 

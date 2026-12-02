@@ -311,8 +311,9 @@ export function selectBestAgentForVertical(
 ): Agent | null {
   const providerPriority: Record<Agent['provider'], number> = {
     openhands: 1,
-    mcp: 2,
-    eros: 3,
+    herdr: 2,
+    mcp: 3,
+    eros: 4,
     claude_code: 99,
     codex: 99,
   };
